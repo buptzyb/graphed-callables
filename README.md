@@ -7,8 +7,9 @@ This is a standalone repository maintained as two stacked branches:
 - **`core`** is the pure-PyTorch base and never imports TransformerEngine.
 - **`te`** builds on `core` with optional TE-parity integrations.
 
-**Status:** C0 package scaffold. The public graphing API has not landed yet.
-See `PROVENANCE.md` for the pinned upstream baselines and commit map.
+**Status:** C1 package scaffold with byte-pinned PyTorch v2.11 and
+TransformerEngine v2.16 reference snapshots. The public graphing API has not
+landed yet. See `PROVENANCE.md` for the baselines and commit map.
 
 ## Layers
 
