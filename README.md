@@ -10,7 +10,7 @@ This repository maintains baseline-specific stacked branches:
 - `torch2.13/core+te2.19` adds optional TransformerEngine integration on top of
   the exact `core` tip.
 
-## Implemented through C14
+## Implemented through C15
 
 - Complete reference-only snapshots of PyTorch v2.13.0 and the
   TransformerEngine 2.19 graph oracle at PR #3427 head `a3f1d527`, based on
@@ -72,6 +72,11 @@ This repository maintains baseline-specific stacked branches:
   scheduled buffers are reused. Capture-local strong references are dropped
   after their last consumer so they cannot pin otherwise reusable graph-pool
   storage.
+- Returned graphed callables accept reserved replay-time
+  `cuda_graph_stream`/`cuda_graph_event` kwargs. A side stream waits for its
+  caller before forward and backward replay; afterwards the caller waits either
+  for a user-managed external graph event or, by default, the complete replay
+  stream.
 - Differential CUDA output/gradient/error tests against the native helper. C2
   retains the inherited cyclic-GC capture hazard as explicit baseline evidence.
 

@@ -44,6 +44,7 @@ Both snapshots are reference-only and never imported by runtime code.
 | C12 | Public multi-chunk and multi-microbatch ordered schedules with chunk-major invocation layout | TransformerEngine ordered graph work from #575 fixed commit `73f8d90b2f8377c05510410fd87b096b74611749`, #1233 fixed commit `ae393e81cd2b0da291888974f3c33d3793371c0f`, and #1234 fixed commit `64891899aad14f3451cf2b09b685a927395a113b`; retained in TE `869f99c`, with the project-owned synthetic path replacing TE's legacy no-order branch and real schedules preserving C5's PR #3427 last-consumer lifetime |
 | C13 | Lifetime-safe returned parameter gradients and explicit aliasing opt-out | TransformerEngine PR #2937 fixed commit `cd25689560dd3564cca44d89149ffc009c23153b`; retained in TE `869f99c` `graph.py` lines 459–474, 868–875, and 1107–1116 (Apache-2.0), exposing only `clone_param_grads_on_return=True` |
 | C14 | Static input/output reuse, weak references, grad-output deduplication, clone-aware lifetimes, and capture-local strong-reference release | TransformerEngine #1234 fixed commit `64891899aad14f3451cf2b09b685a927395a113b`, #1992 fixed commit `e950ceb0ad5be6997a71f0e0c10c9e4a3786d692`, #2018 fixed commit `06947e87b5511f8ad69ccd00286de9227f0fad24`, #2426 fixed commit `50352325811043208f5b2a5edbb941ca560df2d0`, and PR #3427 commit `d2c99f3a9dab1c2c25115adc84b2d2cac1df5bc1`; TE's weak-reference helpers map to `_buffers.py`, while pytree-aware signatures are project adaptations. |
+| C15 | Replay-time stream and event synchronization for forward and backward graphs | TransformerEngine #2435 fixed commit `bba7bf6a4101e150d1aaf9278608385214d09684`; retained in TE `869f99c` `graph.py` lines 1035–1169 (Apache-2.0), with project-owned early rejection of reserved capture-time keyword names. |
 
 ## Inherited baseline limitations
 
@@ -64,3 +65,6 @@ Both snapshots are reference-only and never imported by runtime code.
   assumes contiguous CUDA storage.
 - With `num_warmup_iters=0`, unused module parameters cannot be discovered and
   filtered before capture.
+- `cuda_graph_stream` and `cuda_graph_event` are reserved for replay control and
+  cannot be sampled callable keyword arguments. Event-based cross-stream return
+  synchronization requires an external CUDA event recorded inside the graph.
