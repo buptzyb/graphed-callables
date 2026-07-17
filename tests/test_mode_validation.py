@@ -26,7 +26,7 @@ def test_plain_callable_counts_as_training_for_mode_consistency():
         make_graphed_callables((lambda tensor: tensor, inference), args)
 
 
-def test_c8_does_not_change_public_signature():
+def test_public_signature_through_c9():
     signature = inspect.signature(make_graphed_callables)
     assert list(signature.parameters) == [
         "callables",
@@ -34,6 +34,7 @@ def test_c8_does_not_change_public_signature():
         "num_warmup_iters",
         "allow_unused_input",
         "pool",
+        "sample_kwargs",
         "extra_generators",
         "pre_warmup_hook",
         "post_warmup_hook",

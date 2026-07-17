@@ -22,18 +22,14 @@ class _FakeGraph:
         self.generators.append(generator)
 
 
-def test_extra_generators_is_the_first_keyword_only_extension():
-    parameters = list(inspect.signature(make_graphed_callables).parameters.values())
-    assert [parameter.name for parameter in parameters[:6]] == [
-        "callables",
-        "sample_args",
-        "num_warmup_iters",
-        "allow_unused_input",
-        "pool",
-        "extra_generators",
-    ]
-    assert parameters[5].kind is inspect.Parameter.KEYWORD_ONLY
-    assert parameters[5].default is None
+def test_extra_generators_is_immediately_before_warmup_hooks():
+    parameters = inspect.signature(make_graphed_callables).parameters
+    names = list(parameters)
+    extra_index = names.index("extra_generators")
+    assert names.index("sample_kwargs") < extra_index
+    assert names[extra_index + 1] == "pre_warmup_hook"
+    assert parameters["extra_generators"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameters["extra_generators"].default is None
 
 
 @pytest.mark.parametrize("bad", (object(), "generator", iter(())))

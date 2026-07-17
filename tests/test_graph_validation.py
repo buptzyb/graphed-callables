@@ -26,6 +26,7 @@ def test_first_five_signature_parameters_match_torch_native():
         (p.name, p.default, p.kind) for p in native.parameters.values()
     ]
     assert [parameter.name for parameter in list(ours.parameters.values())[5:]] == [
+        "sample_kwargs",
         "extra_generators",
         "pre_warmup_hook",
         "post_warmup_hook",
@@ -37,7 +38,7 @@ def test_public_docstring_extends_the_pytorch_baseline_docstring():
     doc = inspect.getdoc(make_graphed_callables)
     assert doc is not None
     assert "Arguments:" in doc
-    assert "sample_kwargs" not in doc
+    assert "sample_kwargs" in doc
     assert "extra_generators" in doc
     assert "pre_warmup_hook" in doc
     assert "post_warmup_hook" in doc
