@@ -59,6 +59,7 @@ self-contained support domains are extracted.
 | C8 | simplified capture-time hooks, global warmup hooks, and full-schedule warmup iterations | TE PR #2831 @ `9ad510399a71b2273a35f1caba9393ff771fcc82` plus TE v2.16 warmup hooks (Apache-2.0); project-reviewed single-argument hook contract |
 | C9 | `retain_graph_in_backward` capture policy | TE #1345 @ `a132ac499d3b388b6fe658dfda03829a06edc3c3` (Apache-2.0) |
 | C10 | backward-based gradient harvesting and `None` output leaves | TE #2518 @ `324be3324278723bd8f66196ed1ccac29b94bd7f` and TE #2657 @ `8ebb47e5997d4fbfe3c9fddfa5b40e6a268368d8` (Apache-2.0); project-owned strict unused-input checks and exception-safe gradient restoration |
+| C11 | multi-chunk, multi-microbatch `_order` scheduling | TE #575 @ `73f8d90fe4f642c1ae86d387cc51d47dc40e6c7b`, #1233 @ `ae393e81ea5816bc0e53af47cf49acc588394ba8`, and #1234 @ `64891899687dacb8293f8dc4ee786e16a47e1c02` as present in TE v2.16 (Apache-2.0); project-owned complete schedule validation and single-backbone no-order compatibility |
 
 ## Recorded decisions
 
@@ -80,3 +81,4 @@ self-contained support domains are extracted.
 | Negative `num_warmup_iters` values are accepted as an empty warmup range | torch-native range behavior |
 | Requires-grad sample inputs must be leaves or explicitly retain their gradients | TE #2518 backward-based harvesting reads `input.grad`; project-owned early diagnosis |
 | Requires-grad tensors captured only through a closure are outside the isolated static input surface | TE #2518 backward-based harvesting |
+| Explicit-order graphed invocations must be replayed in the same schedule used for capture | TE v2.16 shared-pool ordered capture contract |

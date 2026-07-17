@@ -69,6 +69,8 @@ def test_base_signature_matches_torch_native():
         ("pre_warmup_hook", None),
         ("post_warmup_hook", None),
         ("capture_time_hooks", None),
+        ("_order", None),
+        ("_num_layers_per_chunk", None),
     ]
     clone_parameter = ours.parameters["clone_param_grads_on_return"]
     assert clone_parameter.name == "clone_param_grads_on_return"
@@ -192,6 +194,85 @@ def test_non_leaf_requires_grad_sample_rejected_before_cuda_use():
     leaf = torch.randn(2, 4, requires_grad=True)
     with pytest.raises(RuntimeError, match="must be leaf tensors or have retain_grad"):
         make_graphed_callables(linear, (leaf * 2,))
+
+
+def _ordered_validation_inputs(num_samples=4):
+    modules = (torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+    sample_args = tuple(
+        (torch.randn(2, 4, requires_grad=True),) for _ in range(num_samples)
+    )
+    return modules, sample_args
+
+
+@pytest.mark.parametrize(
+    ("order", "error", "message"),
+    [
+        ((1, 2, -2, -1), TypeError, "must be a list"),
+        ([], ValueError, "must not be empty"),
+        ([1.5, 2, -2, -1], ValueError, "only non-zero integers"),
+        ([True, 2, -2, -1], ValueError, "only non-zero integers"),
+        ([1, 0, -1, 0], ValueError, "must be non-zero"),
+        ([-1, -1], ValueError, "at least one forward"),
+        ([1, -2], ValueError, "chunk ids must be within"),
+        ([1, 2, -2, -1, 1], ValueError, "num_model_chunks"),
+        ([2, 2, -2, -2], ValueError, "must appear exactly"),
+    ],
+)
+def test_order_entries_are_validated_before_cuda(order, error, message):
+    modules, sample_args = _ordered_validation_inputs()
+    with pytest.raises(error, match=message):
+        make_graphed_callables(modules, sample_args, _order=order)
+
+
+def test_order_requires_tuple_callables():
+    module = torch.nn.Linear(4, 4)
+    sample = (torch.randn(2, 4, requires_grad=True),)
+    with pytest.raises(ValueError, match="requires a tuple of callables"):
+        make_graphed_callables(module, sample, _order=[1, -1])
+
+
+def test_order_sample_and_layer_dimensions_are_validated():
+    modules, two_samples = _ordered_validation_inputs(num_samples=2)
+    with pytest.raises(ValueError, match="Cannot derive layers per chunk"):
+        make_graphed_callables(
+            modules,
+            two_samples,
+            _order=[1, 2, 1, 2, -2, -1, -2, -1],
+        )
+
+    _, four_samples = _ordered_validation_inputs()
+    with pytest.raises(ValueError, match="Callables should have 4 entries"):
+        make_graphed_callables(
+            modules,
+            four_samples,
+            _order=[1, 2, -2, -1],
+            _num_layers_per_chunk=[2, 2],
+        )
+    with pytest.raises(ValueError, match="list of 2 integers"):
+        make_graphed_callables(
+            modules,
+            four_samples,
+            _order=[1, 2, -2, -1],
+            _num_layers_per_chunk=[1, 1, 1],
+        )
+    with pytest.raises(ValueError, match="positive integers"):
+        make_graphed_callables(
+            modules,
+            two_samples,
+            _order=[1, 2, -2, -1],
+            _num_layers_per_chunk=[1, 0],
+        )
+
+
+def test_order_sample_kwargs_are_per_invocation():
+    modules, sample_args = _ordered_validation_inputs()
+    with pytest.raises(ValueError, match="sample_kwargs and sample_args"):
+        make_graphed_callables(
+            modules,
+            sample_args,
+            sample_kwargs=({}, {}),
+            _order=[1, 2, 1, 2, -2, -1, -2, -1],
+        )
 
 
 def test_public_api_surface():

@@ -7,7 +7,7 @@ This is a standalone repository maintained as two stacked branches:
 - **`core`** is the pure-PyTorch base and never imports TransformerEngine.
 - **`te`** builds on `core` with optional TE-parity integrations.
 
-**Status:** C10 core with recompute-compatible backward harvesting plus
+**Status:** C11 core with validated multi-chunk scheduling plus
 byte-pinned PyTorch v2.11 and TransformerEngine v2.16 reference snapshots.
 See `PROVENANCE.md` for the upstream baselines and commit map.
 
@@ -36,6 +36,10 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
 - Capture-time gradients are harvested with `torch.autograd.backward` and
   `input.grad`, enabling reentrant and non-reentrant activation recomputation.
   Output pytrees may contain `None` leaves.
+- `_order` and `_num_layers_per_chunk` expose the official TE v2.16
+  chunk-major layout for multi-chunk, multi-microbatch schedules. Explicit
+  schedules return one graphed function per invocation without replacing the
+  original module forwards.
 
 ## Source layout
 
@@ -47,8 +51,7 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
 ## Roadmap
 
 - **`core`** — planned generic enhancements on the PyTorch `v2.11.0` baseline:
-  interleaved pipeline capture (`_order`), static buffer reuse, replay
-  stream/event control, graph `reset()`.
+  static buffer reuse, replay stream/event control, graph `reset()`.
 - **`te`** — planned TE-parity stack: `backward_dw` (import-free protocol), FP8/FP4
   recipe options, TE RNG tracker, TE module-state save/restore.
 
