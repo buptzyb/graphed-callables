@@ -44,19 +44,21 @@ def test_base_signature_matches_torch_native():
     assert [(p.name, p.default) for p in ours_params] == [
         (p.name, p.default) for p in native_params
     ]
-    additive_parameter = list(ours.parameters.values())[len(native_params)]
-    assert additive_parameter.name == "sample_kwargs"
-    assert additive_parameter.default is None
-    clone_parameter = list(ours.parameters.values())[len(native_params) + 1]
-    assert clone_parameter.name == "clone_param_grads_on_return"
-    assert clone_parameter.default is True
-    assert f"_{clone_parameter.name}" not in ours.parameters
-    hook_parameters = list(ours.parameters.values())[len(native_params) + 2 :]
-    assert [(parameter.name, parameter.default) for parameter in hook_parameters] == [
+    additive_parameters = list(ours.parameters.values())[len(native_params) :]
+    assert [
+        (parameter.name, parameter.default) for parameter in additive_parameters
+    ] == [
+        ("sample_kwargs", None),
+        ("clone_param_grads_on_return", True),
+        ("retain_graph_in_backward", False),
         ("pre_warmup_hook", None),
         ("post_warmup_hook", None),
         ("capture_time_hooks", None),
     ]
+    clone_parameter = ours.parameters["clone_param_grads_on_return"]
+    assert clone_parameter.name == "clone_param_grads_on_return"
+    assert clone_parameter.default is True
+    assert f"_{clone_parameter.name}" not in ours.parameters
 
 
 def test_preregistered_module_hooks_rejected():

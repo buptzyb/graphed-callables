@@ -57,6 +57,7 @@ self-contained support domains are extracted.
 | C6 | `sample_kwargs` pytrees and replay structure guards | TE `v2.16` kwargs path (history: #945; Apache-2.0) plus project-owned validation |
 | C7 | lifetime-safe returned parameter gradients | TE PR #2937 @ `cd25689560dd3564cca44d89149ffc009c23153b` (Apache-2.0); public parameter renamed for release |
 | C8 | simplified capture-time hooks, global warmup hooks, and full-schedule warmup iterations | TE PR #2831 @ `9ad510399a71b2273a35f1caba9393ff771fcc82` plus TE v2.16 warmup hooks (Apache-2.0); project-reviewed single-argument hook contract |
+| C9 | `retain_graph_in_backward` capture policy | TE #1345 @ `a132ac499d3b388b6fe658dfda03829a06edc3c3` (Apache-2.0) |
 
 ## Recorded decisions
 

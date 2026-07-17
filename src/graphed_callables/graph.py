@@ -95,6 +95,7 @@ def make_graphed_callables(
     pool: _POOL_HANDLE | None = None,
     sample_kwargs: dict[str, object] | None = None,
     clone_param_grads_on_return: bool = True,
+    retain_graph_in_backward: bool = False,
     pre_warmup_hook: Callable[[], None] | None = None,
     post_warmup_hook: Callable[[], None] | None = None,
     capture_time_hooks: list[_CaptureTimeHooks | None] | None = None,
@@ -110,6 +111,7 @@ def make_graphed_callables(
     pool: _POOL_HANDLE | None = None,
     sample_kwargs: tuple[dict[str, object], ...] | None = None,
     clone_param_grads_on_return: bool = True,
+    retain_graph_in_backward: bool = False,
     pre_warmup_hook: Callable[[], None] | None = None,
     post_warmup_hook: Callable[[], None] | None = None,
     capture_time_hooks: list[_CaptureTimeHooks | None] | None = None,
@@ -124,6 +126,7 @@ def _make_graphed_callables(
     pool: _POOL_HANDLE | None = None,
     sample_kwargs: dict[str, object] | tuple[dict[str, object], ...] | None = None,
     clone_param_grads_on_return: bool = True,
+    retain_graph_in_backward: bool = False,
     pre_warmup_hook: Callable[[], None] | None = None,
     post_warmup_hook: Callable[[], None] | None = None,
     capture_time_hooks: list[_CaptureTimeHooks | None] | None = None,
@@ -449,6 +452,7 @@ def _make_graphed_callables(
                             ),
                             only_inputs=True,
                             allow_unused=allow_unused_input,
+                            retain_graph=retain_graph_in_backward,
                         )
                     _run_capture_time_hooks(callable_idx, "backward_hooks")
 
@@ -676,6 +680,7 @@ def make_graphed_callables(
     pool: _POOL_HANDLE | None = None,
     sample_kwargs: dict[str, object] | tuple[dict[str, object], ...] | None = None,
     clone_param_grads_on_return: bool = True,
+    retain_graph_in_backward: bool = False,
     pre_warmup_hook: Callable[[], None] | None = None,
     post_warmup_hook: Callable[[], None] | None = None,
     capture_time_hooks: list[_CaptureTimeHooks | None] | None = None,
@@ -725,6 +730,10 @@ def make_graphed_callables(
             with a true ``skip_backward_post_hook`` attribute opt out. Setting this to ``False``
             restores native aliasing and requires callers to consume gradients before replay.
             Default: ``True``.
+        retain_graph_in_backward (bool): Preserve the capture-time autograd graph after
+            backward capture. This is needed when a later capture-time operation reuses
+            that graph. It does not enable higher-order differentiation through replayed
+            graphed callables. Default: ``False``.
         pre_warmup_hook (callable, optional): Called with no arguments once before the
             complete warmup phase, inside the warmup side-stream context.
         post_warmup_hook (callable, optional): Called with no arguments once after the
@@ -781,6 +790,7 @@ def make_graphed_callables(
         pool=pool,
         sample_kwargs=sample_kwargs,
         clone_param_grads_on_return=clone_param_grads_on_return,
+        retain_graph_in_backward=retain_graph_in_backward,
         pre_warmup_hook=pre_warmup_hook,
         post_warmup_hook=post_warmup_hook,
         capture_time_hooks=capture_time_hooks,
