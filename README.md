@@ -10,7 +10,7 @@ This repository maintains baseline-specific stacked branches:
 - `torch2.13/core+te2.19` adds optional TransformerEngine integration on top of
   the exact `core` tip.
 
-## Implemented through C16
+## Implemented through B0
 
 - Complete reference-only snapshots of PyTorch v2.13.0 and the
   TransformerEngine 2.19 graph oracle at PR #3427 head `a3f1d527`, based on
@@ -91,7 +91,11 @@ weak-reference views and project-owned pytree-compatible buffer signatures.
 `graph.py` retains the ordered reuse/lifetime loop so its control flow remains
 directly comparable with the pinned TE oracle.
 
-Optional TE integration is not present at this layer.
+The optional `[te]` extra installs `transformer-engine[pytorch]>=2.19,<2.20`.
+TransformerEngine is imported lazily only when a TE-specific feature requests
+it. Missing, incompatible, or broken installations fail at that boundary with
+an actionable message; all core functionality remains usable without TE. The
+project-owned `_te.py` module is the only TE import and version boundary.
 
 ## Development
 
@@ -99,6 +103,7 @@ PyTorch 2.13 and Python 3.10 or newer are required.
 
 ```bash
 python -m pip install -e '.[test]'
+python -m pip install -e '.[te]'
 python -m pytest -q
 ```
 

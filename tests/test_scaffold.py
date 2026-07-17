@@ -1,4 +1,4 @@
-"""C0 packaging and optional-dependency boundaries."""
+"""C0/B0 packaging and optional-dependency boundaries."""
 
 import os
 import pathlib
@@ -34,7 +34,6 @@ def test_base_package_has_no_te_dependency():
     project = _project()
     deps = project["dependencies"]
     assert not any("transformer" in dep.lower() for dep in deps)
-    assert "te" not in project.get("optional-dependencies", {})
 
 
 def test_import_does_not_load_te():

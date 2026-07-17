@@ -47,6 +47,12 @@ Both snapshots are reference-only and never imported by runtime code.
 | C15 | Replay-time stream and event synchronization for forward and backward graphs | TransformerEngine #2435 fixed commit `bba7bf6a4101e150d1aaf9278608385214d09684`; retained in TE `869f99c` `graph.py` lines 1035–1169 (Apache-2.0), with project-owned early rejection of reserved capture-time keyword names. |
 | C16 | Idempotent, terminal per-invocation `reset()`, static-state release, and uniform forward/backward/eager-fallback rejection | TransformerEngine #2367 fixed commit `262c184eb8331dcb50037477881900e46bd5c5f2` plus PR #3427 fixed commit `a3f1d527a9fd879ba7133505814a289b3b2da9c7` (Apache-2.0). |
 
+## TE branch additions
+
+| Commit | Adds | Source |
+|--------|------|--------|
+| B0 | Version-bounded `[te]` extra, lazy import, and fail-fast adapter in `_te.py` | Project-owned (BSD-3-Clause); compatibility target is the TE 2.19 release oracle at `869f99c` |
+
 ## Inherited baseline limitations
 
 - Re-graphing an already-graphed module chains forward wrappers.
