@@ -10,7 +10,7 @@ This repository maintains baseline-specific stacked branches:
 - `torch2.13/core+te2.19` adds optional TransformerEngine integration on top of
   the exact `core` tip.
 
-## Implemented through C10
+## Implemented through C11
 
 - Complete reference-only snapshots of PyTorch v2.13.0 and the
   TransformerEngine 2.19 graph oracle at PR #3427 head `a3f1d527`, based on
@@ -53,6 +53,10 @@ This repository maintains baseline-specific stacked branches:
 - `retain_graph_in_backward=True` preserves the capture-time autograd graph for
   later capture-time consumers without changing first-order replay semantics or
   enabling higher-order replay differentiation.
+- Capture-time gradients are harvested with `torch.autograd.backward` and
+  `input.grad`, enabling reentrant and non-reentrant activation recomputation.
+  Output pytrees may contain `None` leaves; unused module parameters are filtered
+  after the first warmup and the gradient-bearing set must remain stable.
 - Differential CUDA output/gradient/error tests against the native helper. C2
   retains the inherited cyclic-GC capture hazard as explicit baseline evidence.
 

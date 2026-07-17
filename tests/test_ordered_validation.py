@@ -27,7 +27,7 @@ def test_internal_source_has_one_order_loop_per_phase_and_no_no_order_branch():
     source = inspect.getsource(_make_graphed_callables)
     assert source.count("for c_id in _order:") == 2
     assert "_order is None" not in source
-    assert "for _ in range(num_warmup_iters):" in source
-    assert source.index("for _ in range(num_warmup_iters):") < source.index(
+    assert "for warmup_iter in range(num_warmup_iters):" in source
+    assert source.index("for warmup_iter in range(num_warmup_iters):") < source.index(
         "for c_id in _order:"
     )

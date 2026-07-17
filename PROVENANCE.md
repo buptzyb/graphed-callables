@@ -40,6 +40,7 @@ Both snapshots are reference-only and never imported by runtime code.
 | C8 | Uniform training-state validation, forward-only inference capture, immediate inference-warmup output release, and zero-warmup boundary | TransformerEngine `869f99c` training/inference boundaries (history: TE #1355 and #1095) plus PR #3427 commit `698cd802939f3b459c30b1ffa43d5ab21ad3e166`, preserving PyTorch plain-callable support and adding an explicit inference-backward diagnostic |
 | C9 | `sample_kwargs`, positional/keyword pytree flattening, and replay structure validation | TransformerEngine `869f99c` `graph.py` keyword-input path (history: TE #945), with project-owned strict Tensor-leaf and structure diagnostics |
 | C10 | `retain_graph_in_backward` capture policy | TransformerEngine issue #1345, fixed commit `a132ac499d3b388b6fe658dfda03829a06edc3c3`; retained in TE `869f99c` (Apache-2.0) |
+| C11 | backward-based gradient harvesting, recompute support, `None` output leaves, and stable unused-parameter filtering | TE #2518 fixed commit `324be3324278723bd8f66196ed1ccac29b94bd7f` and TE #2657 fixed commit `8ebb47e5997d4fbfe3c9fddfa5b40e6a268368d8`; retained in TE `869f99c` (Apache-2.0), with project-owned exception-safe restoration and gradient-set diagnostics |
 
 ## Inherited baseline limitations
 
@@ -47,3 +48,6 @@ Both snapshots are reference-only and never imported by runtime code.
 - Duplicate module objects overwrite their own `forward` attributes.
 - CPU sample tensors are diagnosed only when CUDA capture begins.
 - Negative `num_warmup_iters` behaves as an empty Python range.
+- Requires-grad sample inputs must be leaves or explicitly retain their gradients.
+- Requires-grad tensors captured only through a closure are outside the isolated
+  static input surface.

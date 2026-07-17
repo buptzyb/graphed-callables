@@ -15,13 +15,13 @@ cuda_only = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires C
 @pytest.mark.parametrize("retain", (False, True))
 def test_retain_policy_reaches_capture_backward_only(monkeypatch, retain):
     seen = []
-    real_grad = torch.autograd.grad
+    real_backward = torch.autograd.backward
 
     def spy(*args, **kwargs):
         seen.append(kwargs.get("retain_graph"))
-        return real_grad(*args, **kwargs)
+        return real_backward(*args, **kwargs)
 
-    monkeypatch.setattr(torch.autograd, "grad", spy)
+    monkeypatch.setattr(torch.autograd, "backward", spy)
     module = torch.nn.Linear(16, 16).cuda()
     sample = torch.randn(4, 16, device="cuda", requires_grad=True)
     make_graphed_callables(
