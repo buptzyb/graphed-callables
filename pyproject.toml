@@ -7,8 +7,8 @@ name = "graphed-callables"
 version = "0.2.0.dev0"
 description = "An extended, TE-compatible superset of torch.cuda.make_graphed_callables"
 readme = "README.md"
-license = "BSD-3-Clause"
-license-files = ["LICENSE", "PROVENANCE.md"]
+license = "BSD-3-Clause AND Apache-2.0"
+license-files = ["LICENSE", "PROVENANCE.md", "THIRD_PARTY_LICENSES/*"]
 requires-python = ">=3.10"
 dependencies = ["torch>=2.13,<2.14"]
 

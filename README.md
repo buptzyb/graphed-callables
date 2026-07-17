@@ -10,10 +10,11 @@ This repository maintains baseline-specific stacked branches:
 - `torch2.13/core+te2.19` adds optional TransformerEngine integration on top of
   the exact `core` tip.
 
-This C0 scaffold establishes packaging, licensing, and CI for the new stack.
-Runtime implementation and pinned upstream snapshots are added by later
-feature commits, so importing the package at this layer exposes only its
-development version.
+The runtime implementation is not present yet. C1 pins complete, reference-only
+snapshots of PyTorch v2.13.0 and the TransformerEngine 2.19 graph oracle at
+PR #3427 head `a3f1d527a9fd879ba7133505814a289b3b2da9c7`. That PR is based on the exact
+same `graph.py` blob as commit `869f99c47d5773e3dbf4a85d4cc8679c4e050089`.
+Importing the package never loads those snapshots.
 
 ## Development
 

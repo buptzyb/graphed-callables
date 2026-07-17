@@ -4,11 +4,30 @@ This history is an independent PyTorch 2.13 / TransformerEngine 2.19 feature
 stack. It does not inherit implementation commits from earlier baseline
 branches.
 
+## Pinned upstream references
+
+- PyTorch official tag `v2.13.0`, commit
+  `cf30153c4c131c8164ee7798e5022d810682e2cb`.
+  - Source: `torch/cuda/graphs.py`.
+  - SHA256: `15b535903f0832cbfbf83070c663ed899a9fd87b5499befde5087b4c2962ed81`.
+  - Snapshot: `src/graphed_callables/_upstream/torch_v2_13_0_cuda_graphs.py`.
+- TransformerEngine 2.19 base oracle, commit
+  `869f99c47d5773e3dbf4a85d4cc8679c4e050089` (`2.19.0.dev0` at the pin),
+  plus PR #3427 fixed head
+  `a3f1d527a9fd879ba7133505814a289b3b2da9c7`. PR base
+  `e6690f47939395940f24cc1fe0c798f792330b7d` and `869f99c` share the exact
+  `graph.py` Git blob `b298b3d8fff9c36f9fce7e520bbb8fb08078cfbd`.
+  - Source: `transformer_engine/pytorch/graph.py`.
+  - Patched snapshot SHA256:
+    `8a487b64e2dd3ffb24e945e43ef68dc8f04cbfd5336bb65549104887a5dd57e4`.
+  - Snapshot:
+    `src/graphed_callables/_upstream/transformer_engine_2_19_0_dev_graph.py`.
+
+Both snapshots are reference-only and never imported by runtime code.
+
 ## Commit map
 
 | Commit | Adds | Source |
 |--------|------|--------|
 | C0 | Standalone package scaffold, base dependency boundary, and CI | Project-owned (BSD-3-Clause) |
-
-Upstream reference snapshots and their licenses are introduced by C1. No
-upstream source is present or imported at C0.
+| C1 | Complete upstream snapshots, hashes, and licenses | PyTorch v2.13.0 (BSD-3-Clause), TransformerEngine `869f99c`, and PR #3427 head `a3f1d527` (Apache-2.0) |
