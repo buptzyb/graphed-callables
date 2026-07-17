@@ -10,7 +10,7 @@ This repository maintains baseline-specific stacked branches:
 - `torch2.13/core+te2.19` adds optional TransformerEngine integration on top of
   the exact `core` tip.
 
-## Implemented through C3
+## Implemented through C4
 
 - Complete reference-only snapshots of PyTorch v2.13.0 and the
   TransformerEngine 2.19 graph oracle at PR #3427 head `a3f1d527`, based on
@@ -22,11 +22,12 @@ This repository maintains baseline-specific stacked branches:
   the public function, while the internal helper has only a short description.
 - Public `set_capture_start`, `set_capture_end`, and `is_graph_capturing`
   helpers report whether the public wrapper is executing capture setup.
-- Differential CUDA output/gradient/error tests against the native helper,
-  including the inherited cyclic-GC capture hazard as explicit evidence.
+- Automatic cyclic GC is disabled only while CUDA graph contexts are active;
+  both GC and capture-state flags are restored on every exceptional exit.
+- Differential CUDA output/gradient/error tests against the native helper. C2
+  retains the inherited cyclic-GC capture hazard as explicit baseline evidence.
 
-Runtime behavior remains the PyTorch baseline. Ordered capture, GC protection,
-and optional TE integration are not present at this layer.
+Ordered capture and optional TE integration are not present at this layer.
 
 ## Development
 

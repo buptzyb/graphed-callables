@@ -1,5 +1,7 @@
-"""C3 CPU-tier validation and public-surface tests."""
+"""C4 CPU-tier validation and public-surface tests."""
 
+import contextlib
+import gc
 import inspect
 
 import pytest
@@ -84,7 +86,67 @@ def test_public_wrapper_marks_internal_call_as_capturing(monkeypatch):
     assert not is_graph_capturing()
 
 
-def test_c3_public_api_contains_capture_state_runtime():
+def test_public_wrapper_restores_capture_state_after_exception(monkeypatch):
+    def fail_make(*args, **kwargs):
+        assert is_graph_capturing()
+        raise RuntimeError("capture setup failed")
+
+    set_capture_end()
+    monkeypatch.setattr(graph_module, "_make_graphed_callables", fail_make)
+    with pytest.raises(RuntimeError, match="capture setup failed"):
+        make_graphed_callables(lambda: None, ())
+    assert not is_graph_capturing()
+
+
+def test_graph_context_disables_and_restores_automatic_gc(monkeypatch):
+    observations = []
+
+    @contextlib.contextmanager
+    def fake_cuda_graph(*args, **kwargs):
+        observations.append(("enter", gc.isenabled()))
+        yield
+        observations.append(("exit", gc.isenabled()))
+
+    monkeypatch.setattr(torch.cuda, "graph", fake_cuda_graph)
+    gc.enable()
+    with graph_module._graph_context_wrapper(object()):
+        observations.append(("body", gc.isenabled()))
+    assert observations == [("enter", False), ("body", False), ("exit", False)]
+    assert gc.isenabled()
+
+
+def test_graph_context_restores_gc_after_exception(monkeypatch):
+    @contextlib.contextmanager
+    def fake_cuda_graph(*args, **kwargs):
+        assert not gc.isenabled()
+        yield
+        raise RuntimeError("capture failed")
+
+    monkeypatch.setattr(torch.cuda, "graph", fake_cuda_graph)
+    gc.enable()
+    with pytest.raises(RuntimeError, match="capture failed"):
+        with graph_module._graph_context_wrapper(object()):
+            pass
+    assert gc.isenabled()
+
+
+def test_graph_context_preserves_pre_disabled_gc(monkeypatch):
+    @contextlib.contextmanager
+    def fake_cuda_graph(*args, **kwargs):
+        assert not gc.isenabled()
+        yield
+
+    monkeypatch.setattr(torch.cuda, "graph", fake_cuda_graph)
+    gc.disable()
+    try:
+        with graph_module._graph_context_wrapper(object()):
+            assert not gc.isenabled()
+        assert not gc.isenabled()
+    finally:
+        gc.enable()
+
+
+def test_c4_public_api_contains_capture_state_runtime():
     assert graphed_callables.__all__ == [
         "__version__",
         "is_graph_capturing",

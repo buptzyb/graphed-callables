@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import typing
 from collections.abc import Callable
 from typing import overload, TYPE_CHECKING, TypeAlias, Union
@@ -53,9 +54,21 @@ def graph_pool_handle() -> _POOL_HANDLE:
 
 @contextlib.contextmanager
 def _graph_context_wrapper(*args: object, **kwargs: object):
-    """Wrap ``torch.cuda.graph`` for later capture-safety extensions."""
-    with torch.cuda.graph(*args, **kwargs):
-        yield
+    """Disable automatic cyclic GC while a CUDA graph capture is active.
+
+    Destroying an unreachable graph from cyclic GC during another capture can
+    invalidate the active capture. Preserve the caller's original GC state even
+    when entering, running, or leaving the graph context raises.
+    """
+    gc_was_enabled = gc.isenabled()
+    if gc_was_enabled:
+        gc.disable()
+    try:
+        with torch.cuda.graph(*args, **kwargs):
+            yield
+    finally:
+        if gc_was_enabled:
+            gc.enable()
 
 
 _R = TypeVar("_R")
@@ -427,12 +440,13 @@ def make_graphed_callables(
         caching. The context manager `torch.cuda.amp.autocast()` must have `cache_enabled=False`.
     """
     set_capture_start()
-    result = _make_graphed_callables(
-        callables,
-        sample_args,
-        num_warmup_iters=num_warmup_iters,
-        allow_unused_input=allow_unused_input,
-        pool=pool,
-    )
-    set_capture_end()
-    return result
+    try:
+        return _make_graphed_callables(
+            callables,
+            sample_args,
+            num_warmup_iters=num_warmup_iters,
+            allow_unused_input=allow_unused_input,
+            pool=pool,
+        )
+    finally:
+        set_capture_end()

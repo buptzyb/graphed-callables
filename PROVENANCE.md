@@ -33,6 +33,7 @@ Both snapshots are reference-only and never imported by runtime code.
 | C1 | Complete upstream snapshots, hashes, and licenses | PyTorch v2.13.0 (BSD-3-Clause), TransformerEngine `869f99c`, and PR #3427 head `a3f1d527` (Apache-2.0) |
 | C2 | Standalone `make_graphed_callables` baseline and parity matrix | PyTorch v2.13.0 `torch/cuda/graphs.py` (BSD-3-Clause); public-symbol adaptation only |
 | C3 | TE-shaped `_make_graphed_callables`/public wrapper, capture-state API, overloads, and direct public docstring | TransformerEngine `869f99c` `graph.py` lines 32–72, 145–163, and 1336 onward (Apache-2.0), retaining the C2 PyTorch implementation body |
+| C4 | Exception-safe automatic-GC capture guard and capture-state restoration | TransformerEngine `869f99c` `graph.py` lines 87–102 (Apache-2.0), strengthened with `finally` restoration for graph-context and public-wrapper exceptions |
 
 ## Inherited baseline limitations
 
@@ -40,5 +41,3 @@ Both snapshots are reference-only and never imported by runtime code.
 - Duplicate module objects overwrite their own `forward` attributes.
 - CPU sample tensors are diagnosed only when CUDA capture begins.
 - Negative `num_warmup_iters` behaves as an empty Python range.
-- A dead cycle holding a CUDA graph can invalidate another active capture when
-  cyclic GC destroys it; C2 retains an expected-failure reproducer.

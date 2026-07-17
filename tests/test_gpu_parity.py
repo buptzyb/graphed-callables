@@ -1,4 +1,4 @@
-"""C2 GPU-tier differential parity matrix vs torch.cuda.make_graphed_callables.
+"""C4 GPU-tier differential parity matrix vs torch.cuda.make_graphed_callables.
 
 The identity anchor: on the torch-native argument subset, graphed_callables
 must behave identically to the native implementation. Every case builds two
@@ -230,6 +230,31 @@ def test_autocast_cache_rejected():
     with torch.autocast(device_type="cuda", dtype=torch.float16, cache_enabled=True):
         with pytest.raises(RuntimeError, match="autocast caching"):
             make_graphed_callables(lin, (x,))
+
+
+@cuda_only
+def test_capture_disables_automatic_gc_and_restores_it():
+    import gc
+
+    class Recorder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(4, device="cuda"))
+            self.gc_states = []
+
+        def forward(self, x):
+            self.gc_states.append(gc.isenabled())
+            return x * self.weight
+
+    module = Recorder()
+    sample = torch.ones(4, device="cuda", requires_grad=True)
+    gc.enable()
+    make_graphed_callables(module, (sample,), num_warmup_iters=2)
+
+    # Warmup executes outside graph contexts; forward graph capture does not.
+    assert module.gc_states[:2] == [True, True]
+    assert module.gc_states[2] is False
+    assert gc.isenabled()
 
 
 class _Holder:
