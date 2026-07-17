@@ -7,15 +7,16 @@ This is a standalone repository maintained as two stacked branches:
 - **`core`** is the pure-PyTorch base and never imports TransformerEngine.
 - **`te`** builds on `core` with optional TE-parity integrations.
 
-**Status:** C2 standalone baseline, pinned to PyTorch `v2.11.0`, with
-byte-pinned PyTorch and TransformerEngine v2.16 reference snapshots. See
-`PROVENANCE.md` for the upstream baselines and commit map.
+**Status:** C3 standalone baseline with guarded CUDA graph capture and
+byte-pinned PyTorch v2.11 and TransformerEngine v2.16 reference snapshots.
+See `PROVENANCE.md` for the upstream baselines and commit map.
 
 ## Implemented in `core`
 
 - Standalone `make_graphed_callables` on public `torch.cuda` APIs.
 - Capture-state flags: `set_capture_start`, `set_capture_end`, and `is_graph_capturing`.
 - Differential parity matrix against `torch.cuda.make_graphed_callables`.
+- Cyclic GC is disabled around capture to prevent stream invalidation (TE #2092).
 
 ## Source layout
 

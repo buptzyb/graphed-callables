@@ -283,7 +283,7 @@ def _plant_garbage_graph():
     reason="Baseline-torch hazard (TE #2092 scenario): destroying a garbage "
     "graph while another capture is active invalidates the capture. "
     "Reproduces on torch 2.11.0a0+a6c236b9fd1 (NGC 26.03). If this ever "
-    "XPASSes, upstream fixed the hazard and no local guard is required.",
+    "XPASSes, upstream fixed it and _graph_context_wrapper can be dropped.",
     strict=False,
 )
 def test_gc_hazard_exists_in_baseline_torch():
@@ -301,3 +301,41 @@ def test_gc_hazard_exists_in_baseline_torch():
         torch.cuda.synchronize()
     finally:
         gc.enable()
+
+
+@cuda_only
+def test_capture_disables_automatic_gc():
+    """TE #2092 revived: _graph_context_wrapper must disable the automatic
+    cycle collector exactly during capture (warmup untouched), so a pending
+    graph-holding cycle can never be reclaimed while a capture is active.
+    Note gc.disable() only stops *automatic* collection — which is precisely
+    the hazard: allocation-triggered collection firing mid-capture."""
+    import gc
+
+    observed = []
+
+    class M(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lin = torch.nn.Linear(16, 16)
+
+        def forward(self, x):
+            observed.append(gc.isenabled())
+            # allocation pressure that would provoke automatic collection
+            for _ in range(500):
+                a = []
+                a.append(a)
+            return self.lin(x)
+
+    assert gc.isenabled(), "test requires automatic gc on entry"
+    _plant_garbage_graph()
+    m = M().cuda()
+    x = torch.randn(4, 16, device="cuda", requires_grad=True)
+    g = make_graphed_callables(m, (x,))
+    # 3 warmup invocations (gc untouched) + 1 capture invocation (gc disabled)
+    assert observed[:-1] == [True] * (len(observed) - 1), observed
+    assert observed[-1] is False, "gc must be disabled during capture"
+    assert gc.isenabled(), "gc must be re-enabled after capture"
+    y = g(torch.randn(4, 16, device="cuda", requires_grad=True))
+    y.backward(torch.ones_like(y))
+    torch.cuda.synchronize()

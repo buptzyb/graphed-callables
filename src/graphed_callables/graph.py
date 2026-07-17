@@ -7,6 +7,8 @@
 # SPDX-License-Identifier: BSD-3-Clause AND Apache-2.0
 from __future__ import annotations
 
+import contextlib
+import gc
 import typing
 from collections.abc import Callable
 from typing import overload, TYPE_CHECKING, TypeAlias, TypeVar, Union
@@ -52,6 +54,31 @@ def set_capture_end() -> None:
 def is_graph_capturing() -> bool:
     """Return whether a make_graphed_callables capture is underway."""
     return _IS_GRAPH_CAPTURING
+
+
+@contextlib.contextmanager
+def _graph_context_wrapper(*args: object, **kwargs: object):
+    """Wrapper around ``torch.cuda.graph`` that disables the cycle collector
+    during capture.
+
+    Ported from TransformerEngine #2092: automatic garbage collection can
+    destroy a CUDA graph while another graph is being captured, invalidating
+    the active capture (``cudaErrorStreamCaptureInvalidated``). Contrary to
+    the original drop decision (pytorch#161037), the hazard reproduces on the
+    v2.11 deployment baseline (torch 2.11.0a0+a6c236b9fd1, NGC 26.03) —
+    verified 2026-07-17; see tests/test_gpu_parity.py. Unlike TE's version,
+    re-enabling is done in a ``finally`` so a failed capture cannot leave gc
+    disabled.
+    """
+    gc_is_enabled = gc.isenabled()
+    if gc_is_enabled:
+        gc.disable()
+    try:
+        with torch.cuda.graph(*args, **kwargs):
+            yield
+    finally:
+        if gc_is_enabled:
+            gc.enable()
 
 
 _ModuleOrCallable: TypeAlias = Union["torch.nn.Module", Callable[..., object]]
@@ -186,7 +213,7 @@ def _make_graphed_callables(
     per_callable_static_outputs = []
     per_callable_output_unflatten_spec = []
     for func, args, fwd_graph in zip(callables, _sample_args, fwd_graphs):
-        with torch.cuda.graph(fwd_graph, pool=mempool):
+        with _graph_context_wrapper(fwd_graph, pool=mempool):
             func_outputs = func(*args)
 
         flatten_outputs, spec = torch.utils._pytree.tree_flatten(func_outputs)
@@ -209,7 +236,7 @@ def _make_graphed_callables(
         outputs_grad = tuple(o for o in static_outputs if o.requires_grad)
         grad_inputs = None
         if len(outputs_grad) > 0:
-            with torch.cuda.graph(bwd_graph, pool=mempool):
+            with _graph_context_wrapper(bwd_graph, pool=mempool):
                 grad_inputs = torch.autograd.grad(
                     outputs=outputs_grad,
                     inputs=tuple(i for i in static_input_surface if i.requires_grad),

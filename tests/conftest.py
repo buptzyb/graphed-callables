@@ -1,9 +1,11 @@
 """Shared test fixtures.
 
-Graphed callables leave reference cycles holding CUDA graphs. Reclaiming one
-during a later capture invalidates that capture (TE #2092). The parity matrix
-exercises two unguarded baseline paths at C2, so drain garbage deterministically
-around every test.
+Graphed callables leave reference cycles (autograd Function closures holding
+CUDA graphs). If the cycle collector reclaims them while a later capture is
+active, the capture is invalidated (see TE #2092 / _graph_context_wrapper).
+Our implementation guards its own captures, but the parity tests also run the
+*native* torch implementation, which has no guard — so drain garbage
+deterministically around every test.
 """
 
 import gc

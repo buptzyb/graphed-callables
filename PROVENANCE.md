@@ -50,14 +50,17 @@ self-contained support domains are extracted.
 | C0 | package scaffold, TE-independence guards | project-owned (BSD-3-Clause) |
 | C1 | upstream reference snapshots + licenses | PyTorch `v2.11.0` (BSD-3-Clause) and TE `v2.16` (Apache-2.0) |
 | C2 | standalone `make_graphed_callables` + capture flags | PyTorch `v2.11.0` graphs.py + TE #575 flags (Apache-2.0) |
+| C3 | GC guard around capture (revived) | TE #2092 (Apache-2.0) |
 
 ## Recorded decisions
 
-- **TE #2092 GC-disable capture wrapper: required.** C2 verification reproduces
+- **TE #2092 GC-disable capture wrapper: REVIVED.** C2 verification reproduces
   `cudaErrorStreamCaptureInvalidated` on the deployment torch
   (`2.11.0a0+a6c236b9fd1`, NGC 26.03, H100) when a dead graph-holding cycle is
-  collected during another capture. C2 records the baseline hazard as `xfail`;
-  C3 adds the guard.
+  collected during another capture. The baseline hazard remains an `xfail`
+  signal for a future upstream fix. `_graph_context_wrapper` disables cyclic GC
+  around every capture site and restores it in `finally`, including exceptional
+  exits.
 
 ## Inherited upstream limitations
 
