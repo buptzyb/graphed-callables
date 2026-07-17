@@ -44,6 +44,7 @@ self-contained support domains are extracted.
 | `graph.py` | Public overloads and `make_graphed_callables`; TE-aligned `_make_graphed_callables` capture/order/replay spine | PyTorch v2.11 and TE v2.16 mappings below |
 | `_hooks.py` | Capture-time hook container types and validation | TE PR #2831 and TE v2.16 warmup hooks |
 | `_buffers.py` | Static-buffer weak-reference helpers | TE v2.16 `graph.py` (#1234) |
+| `_te.py` | Lazy TE 2.16 import and version boundary | Project-owned compatibility adapter |
 
 ## Commit map
 
@@ -64,6 +65,12 @@ self-contained support domains are extracted.
 | C12 | static input/output reuse, weak references, grad-output deduplication, and unused-parameter filtering | TE #1234 @ `64891899687dacb8293f8dc4ee786e16a47e1c02`, #1992 @ `e950ceb0ad5be6997a71f0e0c10c9e4a3786d692`, #2018 @ `06947e87b5511f8ad69ccd00286de9227f0fad24`, and #2426 @ `50352325811043208f5b2a5edbb941ca560df2d0` (Apache-2.0); project-owned pytree-compatible reuse signatures, flattened-output slot guards, and full-schedule parameter-set stability check |
 | C13 | replay-time stream and event synchronization | TE #2435 @ `bba7bf6a4101e150d1aaf9278608385214d09684` as present in TE v2.16 (Apache-2.0); project-owned reserved-name capture validation |
 | C14 | per-invocation graph `reset()` | TE #2367 @ `262c184eb8331dcb50037477881900e46bd5c5f2` as present in TE v2.16 (Apache-2.0) |
+
+## TE branch (stacked on `core`)
+
+| Commit | Adds | Source |
+|--------|------|--------|
+| B0 | version-bounded `[te]` extra, lazy import, and fail-fast adapter | project-owned (BSD-3-Clause); compatibility target is official TE v2.16 |
 
 ## Recorded decisions
 

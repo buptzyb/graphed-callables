@@ -1,4 +1,4 @@
-"""C0 scaffold guards: import without TE, TE-independence of source and metadata."""
+"""C0/B0 guards for base-install independence from optional TE support."""
 
 import importlib
 import pathlib
@@ -24,6 +24,7 @@ def test_no_te_tokens_in_core_source():
         str(p)
         for p in SRC.rglob("*.py")
         if "_upstream" not in p.parts
+        if p.name != "_te.py"
         if "transformer_engine" in p.read_text(encoding="utf-8")
     ]
     assert hits == [], f"TE tokens found in core source: {hits}"

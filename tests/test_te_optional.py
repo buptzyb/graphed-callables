@@ -1,0 +1,107 @@
+"""B0 tests for the lazy, version-gated optional TE boundary."""
+
+import importlib
+import pathlib
+import sys
+from importlib import metadata
+from types import ModuleType
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
+
+import pytest
+
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def _reset_adapter(monkeypatch):
+    adapter = importlib.import_module("graphed_callables._te")
+    monkeypatch.setattr(adapter, "_TE_CHECKED", False)
+    monkeypatch.setattr(adapter, "_TE_MODULE", None)
+    monkeypatch.setattr(adapter, "_TE_VERSION", None)
+    monkeypatch.setattr(adapter, "_TE_ERROR", None)
+    return adapter
+
+
+def test_te_extra_is_optional_and_version_bounded():
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert project["project"]["optional-dependencies"]["te"] == [
+        "transformer-engine[pytorch]>=2.16,<2.17"
+    ]
+    assert not any(name.startswith("transformer_engine") for name in sys.modules)
+
+
+def test_absent_te_reports_install_action(monkeypatch):
+    adapter = _reset_adapter(monkeypatch)
+
+    def absent(_distribution):
+        raise metadata.PackageNotFoundError("transformer-engine")
+
+    monkeypatch.setattr(adapter.metadata, "version", absent)
+    assert adapter.te_available() is False
+    with pytest.raises(RuntimeError, match="FP8 graph capture requires.*2.16") as caught:
+        adapter.require_te("FP8 graph capture")
+    assert "graphed-callables[te]" in str(caught.value)
+    assert isinstance(caught.value.__cause__, metadata.PackageNotFoundError)
+
+
+def test_incompatible_te_fails_before_framework_import(monkeypatch):
+    adapter = _reset_adapter(monkeypatch)
+    imports = []
+    monkeypatch.setattr(adapter.metadata, "version", lambda _distribution: "2.15.1")
+    monkeypatch.setattr(
+        adapter.importlib,
+        "import_module",
+        lambda name: imports.append(name),
+    )
+
+    assert adapter.te_available() is False
+    error = adapter.te_required_error("TE module state capture")
+    assert "Installed version: 2.15.1" in str(error)
+    assert "requires TransformerEngine 2.16.x" in str(error)
+    assert imports == []
+
+
+@pytest.mark.parametrize("version", ("2.16", "2.16.3", "2.16.0+cuda12"))
+def test_compatible_te_loads_lazily_and_is_cached(monkeypatch, version):
+    adapter = _reset_adapter(monkeypatch)
+    module = ModuleType("transformer_engine.pytorch")
+    imports = []
+    monkeypatch.setattr(adapter.metadata, "version", lambda _distribution: version)
+
+    def load(name):
+        imports.append(name)
+        return module
+
+    monkeypatch.setattr(adapter.importlib, "import_module", load)
+    assert adapter.require_te("TE RNG capture") is module
+    assert adapter.te_available() is True
+    assert adapter.require_te("TE RNG capture") is module
+    assert imports == ["transformer_engine.pytorch"]
+
+
+def test_compatible_version_with_broken_extension_fails_fast(monkeypatch):
+    adapter = _reset_adapter(monkeypatch)
+    monkeypatch.setattr(adapter.metadata, "version", lambda _distribution: "2.16.0")
+
+    def broken(_name):
+        raise OSError("missing TE shared library")
+
+    monkeypatch.setattr(adapter.importlib, "import_module", broken)
+    with pytest.raises(RuntimeError, match="TE backward_dw requires.*2.16") as caught:
+        adapter.require_te("TE backward_dw")
+    assert "missing TE shared library" in str(caught.value)
+    assert isinstance(caught.value.__cause__, OSError)
+
+
+@pytest.mark.parametrize("version", ("unknown", "2", "v2.16"))
+def test_unparseable_te_version_is_incompatible(monkeypatch, version):
+    adapter = _reset_adapter(monkeypatch)
+    monkeypatch.setattr(adapter.metadata, "version", lambda _distribution: version)
+    assert adapter.te_available() is False
+    assert "Cannot parse installed TransformerEngine version" in str(
+        adapter.te_required_error("TE feature")
+    )

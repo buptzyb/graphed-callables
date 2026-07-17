@@ -7,8 +7,8 @@ This is a standalone repository maintained as two stacked branches:
 - **`core`** is the pure-PyTorch base and never imports TransformerEngine.
 - **`te`** builds on `core` with optional TE-parity integrations.
 
-**Status:** complete C0-C14 core stack with graphed-callable reset plus
-byte-pinned PyTorch v2.11 and TransformerEngine v2.16 reference snapshots.
+**Status:** B0 optional-TE boundary stacked on the complete C0-C14 core,
+with byte-pinned PyTorch v2.11 and TransformerEngine v2.16 references.
 See `PROVENANCE.md` for the upstream baselines and commit map.
 
 ## Implemented in `core`
@@ -54,6 +54,13 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
   releases its captured forward and backward graphs. Plain-callable and explicit
   ordered wrappers can then be captured again from their original callables.
 
+## Implemented in `te`
+
+- The optional `[te]` extra installs `transformer-engine[pytorch]>=2.16,<2.17`.
+- TE is imported lazily only when a TE-specific feature asks for it. Missing,
+  incompatible, or broken TE installations fail at that boundary with an
+  actionable message; every core feature remains available without TE.
+
 ## Source layout
 
 - `graph.py` keeps the public overloads, public `make_graphed_callables`,
@@ -61,17 +68,19 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
   spine.
 - `_hooks.py` owns capture-time hook containers and validation.
 - `_buffers.py` owns static-buffer weak-reference helpers.
+- `_te.py` is the only lazy TransformerEngine import/version boundary.
 
 ## Branches
 
 - **`core`** — complete pure-PyTorch C0-C14 stack.
-- **`te`** — planned TE-parity stack: `backward_dw` (import-free protocol), FP8/FP4
-  recipe options, TE RNG tracker, TE module-state save/restore.
+- **`te`** — B0 is implemented here; B1-B4 add import-free `backward_dw`,
+  FP8/quantization options, TE RNG tracking, and TE module-state preservation.
 
 ## Install
 
 ```bash
 pip install -e .
+pip install -e '.[te]'
 ```
 
 ## Tests
