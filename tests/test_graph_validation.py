@@ -1,4 +1,4 @@
-"""C4 CPU-tier validation and public-surface tests."""
+"""C5 CPU-tier validation and public-surface tests."""
 
 import contextlib
 import gc

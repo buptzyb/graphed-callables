@@ -1,4 +1,4 @@
-"""C4 GPU-tier differential parity matrix vs torch.cuda.make_graphed_callables.
+"""C5 GPU-tier differential parity matrix vs torch.cuda.make_graphed_callables.
 
 The identity anchor: on the torch-native argument subset, graphed_callables
 must behave identically to the native implementation. Every case builds two
