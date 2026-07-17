@@ -10,7 +10,7 @@ This repository maintains baseline-specific stacked branches:
 - `torch2.13/core+te2.19` adds optional TransformerEngine integration on top of
   the exact `core` tip.
 
-## Implemented through C15
+## Implemented through C16
 
 - Complete reference-only snapshots of PyTorch v2.13.0 and the
   TransformerEngine 2.19 graph oracle at PR #3427 head `a3f1d527`, based on
@@ -77,6 +77,12 @@ This repository maintains baseline-specific stacked branches:
   caller before forward and backward replay; afterwards the caller waits either
   for a user-managed external graph event or, by default, the complete replay
   stream.
+- Every returned wrapper has an idempotent, terminal per-invocation `reset()`
+  method that releases its forward and backward CUDA graphs together with
+  captured static tensor and parameter references. Forward replay, backward
+  replay, and eager module fallback all raise the same `RuntimeError` after
+  reset. Plain callables and explicit ordered
+  wrappers can then be captured again from their original callable.
 - Differential CUDA output/gradient/error tests against the native helper. C2
   retains the inherited cyclic-GC capture hazard as explicit baseline evidence.
 

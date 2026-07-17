@@ -924,7 +924,16 @@ def _make_graphed_callables(
         static_grad_outputs: tuple[Tensor | None, ...],
         static_grad_inputs: tuple[Tensor | None, ...],
         returned_param_grad_clone_slots: tuple[bool, ...],
-    ) -> Callable[..., object]:
+    ) -> tuple[Callable[..., object], Callable[[], None], Callable[[], None]]:
+        is_reset = False
+
+        def ensure_not_reset() -> None:
+            """Reject replay after this callable's graph state has been released."""
+            if is_reset:
+                raise RuntimeError(
+                    "This graphed callable has been reset and can no longer be used."
+                )
+
         class Graphed(torch.autograd.Function):
             @staticmethod
             # pyrefly: ignore [bad-override]
@@ -934,6 +943,8 @@ def _make_graphed_callables(
                 cuda_graph_event: torch.cuda.Event | None,
                 *inputs: Tensor,
             ) -> tuple[Tensor | None, ...]:
+                ensure_not_reset()
+
                 ctx.cuda_graph_stream = cuda_graph_stream
                 ctx.cuda_graph_event = cuda_graph_event
                 # At this stage, only the user args may (potentially) be new tensors.
@@ -965,6 +976,8 @@ def _make_graphed_callables(
             def backward(
                 ctx: object, *grads: Tensor | None
             ) -> tuple[Tensor | None, ...]:
+                ensure_not_reset()
+
                 if not is_training:
                     raise RuntimeError(
                         "This callable was graphed in inference mode; "
@@ -1007,6 +1020,8 @@ def _make_graphed_callables(
                 return (None, None) + tuple(grad_inputs)
 
         def functionalized(*user_args: object, **user_kwargs: object) -> object:
+            ensure_not_reset()
+
             # The replay stream first waits for the caller stream. An optional
             # external event recorded inside the graph can provide the return
             # synchronization point; otherwise the caller waits for the full
@@ -1063,12 +1078,55 @@ def _make_graphed_callables(
             )
             return torch.utils._pytree.tree_unflatten(out, output_unflatten_spec)
 
-        return functionalized
+        def release_static_state() -> None:
+            """Release per-callable state captured by replay closures."""
+            nonlocal fwd_graph, bwd_graph, is_reset
+            nonlocal module_params
+            nonlocal static_input_surface, static_outputs
+            nonlocal static_grad_outputs, static_grad_inputs
+
+            is_reset = True
+
+            # Drop the per-callable references that can own graph-pool storage.
+            fwd_graph = None  # type: ignore[assignment]
+            bwd_graph = None  # type: ignore[assignment]
+            module_params = ()
+            static_input_surface = ()
+            static_outputs = ()
+            static_grad_outputs = ()
+            static_grad_inputs = ()
+
+        return functionalized, release_static_state, ensure_not_reset
+
+    def make_graphed_attribute_functions(
+        graph_idx: int,
+        release_static_state: Callable[[], None],
+    ) -> Callable[[], None]:
+        """Bind graph lifetime control to one captured invocation."""
+
+        # Snapshot per-callable state so returned closures do not retain the
+        # outer per-callable containers.
+        fwd_graph = fwd_graphs[graph_idx]
+        bwd_graph = bwd_graphs[graph_idx]
+
+        def reset() -> None:
+            """Release this invocation's captured CUDA graphs."""
+            nonlocal fwd_graph, bwd_graph
+
+            for graph in (fwd_graph, bwd_graph):
+                if graph is not None:
+                    graph.reset()
+
+            fwd_graph = None  # type: ignore[assignment]
+            bwd_graph = None  # type: ignore[assignment]
+            release_static_state()
+
+        return reset
 
     # Put together the final graphed callables
     ret: list[_ModuleOrCallable] = []
     for i, func in enumerate(per_callable_invocation_callables):
-        graphed = make_graphed_autograd_function(
+        graphed, release_static_state, ensure_not_reset = make_graphed_autograd_function(
             fwd_graphs[i],
             bwd_graphs[i],
             per_callable_module_params[i],
@@ -1095,8 +1153,11 @@ def _make_graphed_callables(
                 graph_training_state: bool,
                 graphed: Callable[_P, _R],
                 orig_fwd: Callable[_P, _R],
+                ensure_not_reset: Callable[[], None],
             ) -> Callable[_P, _R]:
                 def new_fwd(*user_args: _P.args, **user_kwargs: _P.kwargs) -> _R:
+                    ensure_not_reset()
+
                     # If the module's training-or-eval state matches what we graphed,
                     # run the graph, otherwise run the original forward method
                     if func.training == graph_training_state:
@@ -1107,7 +1168,11 @@ def _make_graphed_callables(
                 return new_fwd
 
             forward = make_graphed_forward(
-                func, func.training, graphed, func.forward
+                func,
+                func.training,
+                graphed,
+                func.forward,
+                ensure_not_reset,
             )
             if order_was_none:
                 func.forward = forward
@@ -1116,6 +1181,12 @@ def _make_graphed_callables(
                 ret.append(forward)
         else:
             ret.append(graphed)
+
+        reset_func = make_graphed_attribute_functions(
+            i,
+            release_static_state,
+        )
+        setattr(ret[-1], "reset", reset_func)
 
     if just_one_callable:
         return ret[0]
@@ -1282,6 +1353,17 @@ def make_graphed_callables(
             replay stream, the caller waits for this event after replay is
             enqueued instead of waiting for the entire replay stream. If
             omitted, the caller waits for the full replay stream.
+
+    Returned callable methods:
+        reset(): Release this invocation's captured forward and backward CUDA
+            graphs together with captured static tensor and parameter
+            references. Reset is idempotent and terminal: subsequent forward,
+            backward, and eager-fallback entry points raise the same
+            ``RuntimeError``. Plain callables and explicit-``_order`` wrappers
+            can be captured again from their original callable. A module
+            captured without explicit ``_order`` cannot be recaptured in place
+            because its ``forward`` remains the retired graph wrapper; use a
+            fresh module instead.
 
     .. note::
         The ``requires_grad`` state of each Tensor leaf in ``sample_args`` and
