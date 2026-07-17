@@ -1,0 +1,83 @@
+"""C2 CPU-tier tests: validation/error paths that trigger before CUDA use, flags API."""
+
+import pytest
+import torch
+
+import graphed_callables
+from graphed_callables import (
+    is_graph_capturing,
+    make_graphed_callables,
+    set_capture_end,
+    set_capture_start,
+)
+
+
+def test_public_docstring_lives_on_public_function():
+    import inspect
+
+    from graphed_callables.graph import _make_graphed_callables
+
+    public_doc = inspect.getdoc(make_graphed_callables)
+    internal_doc = inspect.getdoc(_make_graphed_callables)
+    assert public_doc is not None and "Arguments:" in public_doc
+    assert internal_doc == "Helper method for `make_graphed_callables`."
+    assert make_graphed_callables.__doc__ != _make_graphed_callables.__doc__
+
+
+def test_capture_flags_toggle():
+    set_capture_end()  # make order-independent of any earlier failed capture
+    assert is_graph_capturing() is False
+    set_capture_start()
+    assert is_graph_capturing() is True
+    set_capture_end()
+    assert is_graph_capturing() is False
+
+
+def test_base_signature_matches_torch_native():
+    """The first five parameters (name, default, order) must match torch native."""
+    import inspect
+
+    ours = inspect.signature(make_graphed_callables)
+    native = inspect.signature(torch.cuda.make_graphed_callables)
+    native_params = list(native.parameters.values())
+    ours_params = list(ours.parameters.values())[: len(native_params)]
+    assert [(p.name, p.default) for p in ours_params] == [
+        (p.name, p.default) for p in native_params
+    ]
+
+
+def test_preregistered_module_hooks_rejected():
+    lin = torch.nn.Linear(4, 4)
+    lin.register_forward_hook(lambda m, i, o: None)
+    x = torch.randn(2, 4, requires_grad=True)
+    with pytest.raises(AssertionError, match="must not have hooks"):
+        make_graphed_callables(lin, (x,))
+
+
+def test_trainable_buffer_rejected():
+    class M(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("b", torch.zeros(4).requires_grad_(True))
+
+        def forward(self, x):
+            return x + self.b
+
+    x = torch.randn(2, 4, requires_grad=True)
+    with pytest.raises(AssertionError, match="only parameters may be trainable"):
+        make_graphed_callables(M(), (x,))
+
+
+def test_non_tensor_sample_args_rejected():
+    lin = torch.nn.Linear(4, 4)
+    with pytest.raises(AssertionError, match="only Tensors"):
+        make_graphed_callables(lin, (torch.randn(2, 4), 7))
+
+
+def test_public_api_surface():
+    assert set(graphed_callables.__all__) >= {
+        "make_graphed_callables",
+        "is_graph_capturing",
+        "set_capture_start",
+        "set_capture_end",
+    }

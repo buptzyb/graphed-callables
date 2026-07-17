@@ -33,16 +33,36 @@
   - PR #2937 (wgrad lifetime): `cd25689560dd3564cca44d89149ffc009c23153b`
   - PR #2831 (capture_time_hooks): `9ad510399a71b2273a35f1caba9393ff771fcc82`
 
+## Runtime source map
+
+The main `graph.py` symbol names and wrapper/helper relationship intentionally
+track released TE v2.16 so future upstream changes remain portable. Only
+self-contained support domains are extracted.
+
+| Runtime file | Responsibility | Upstream mapping |
+|--------------|----------------|------------------|
+| `graph.py` | Public overloads and `make_graphed_callables`; TE-aligned `_make_graphed_callables` capture/order/replay spine | PyTorch v2.11 and TE v2.16 mappings below |
+
 ## Commit map
 
 | Commit | Adds | Source |
 |--------|------|--------|
 | C0 | package scaffold, TE-independence guards | project-owned (BSD-3-Clause) |
 | C1 | upstream reference snapshots + licenses | PyTorch `v2.11.0` (BSD-3-Clause) and TE `v2.16` (Apache-2.0) |
+| C2 | standalone `make_graphed_callables` + capture flags | PyTorch `v2.11.0` graphs.py + TE #575 flags (Apache-2.0) |
 
 ## Recorded decisions
 
-- **TE #2092 GC-disable capture wrapper: dropped.** It works around a PyTorch
-  bug fixed upstream by pytorch#161037, which predates the `v2.11.0` baseline.
-  Verify capture-time GC safety at C2; revive as a small `core` commit only if
-  that verification fails.
+- **TE #2092 GC-disable capture wrapper: required.** C2 verification reproduces
+  `cudaErrorStreamCaptureInvalidated` on the deployment torch
+  (`2.11.0a0+a6c236b9fd1`, NGC 26.03, H100) when a dead graph-holding cycle is
+  collected during another capture. C2 records the baseline hazard as `xfail`;
+  C3 adds the guard.
+
+## Inherited upstream limitations
+
+| Behavior | Upstream reference |
+|----------|--------------------|
+| Re-graphing an already-graphed module chains wrappers and replays the old graph inside capture | torch-native forward swap |
+| Duplicate module objects in `callables` both drive the last graph and overwrite attributes | torch-native forward swap |
+| CPU sample tensors are not rejected before CUDA capture | torch-native validation behavior |
