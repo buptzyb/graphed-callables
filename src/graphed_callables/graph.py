@@ -83,6 +83,26 @@ def _graph_context_wrapper(*args: object, **kwargs: object):
             gc.enable()
 
 
+@contextlib.contextmanager
+def _none_grad_context_wrapper(inputs: tuple[Tensor, ...]):
+    """Temporarily clear input gradients and restore them on every exit.
+
+    TE #2518 harvests capture-time gradients with
+    ``torch.autograd.backward`` and ``input.grad`` so reentrant activation
+    recomputation is supported. Clearing the slots isolates that harvesting
+    from caller-owned accumulation. The ``finally`` also restores gradients
+    if forward or backward capture raises.
+    """
+    original_input_grads = tuple(input_tensor.grad for input_tensor in inputs)
+    for input_tensor in inputs:
+        input_tensor.grad = None
+    try:
+        yield
+    finally:
+        for input_tensor, original_grad in zip(inputs, original_input_grads):
+            input_tensor.grad = original_grad
+
+
 _ModuleOrCallable: TypeAlias = Union["torch.nn.Module", Callable[..., object]]
 
 
@@ -261,6 +281,34 @@ def _make_graphed_callables(
         for i in range(len(callables))
     ]
 
+    # Backward-based harvesting reads ``input.grad``. Autograd only populates
+    # that field for leaves, or for non-leaves on which retain_grad() was
+    # explicitly requested. Diagnose an unsupported sample before CUDA use.
+    for static_input_surface, len_user_args in zip(
+        per_callable_static_input_surfaces, per_callable_len_user_args
+    ):
+        for sample_input in static_input_surface[:len_user_args]:
+            if sample_input.requires_grad and not (
+                sample_input.is_leaf or sample_input.retains_grad
+            ):
+                raise RuntimeError(
+                    "Sample inputs that require grad must be leaf tensors or"
+                    " have retain_grad() set: backward-based gradient"
+                    " harvesting reads input.grad. Pass a detached leaf, for"
+                    " example x.detach().clone().requires_grad_(True)."
+                )
+
+    def _check_unused_grad_inputs(
+        grad_inputs: tuple[Tensor | None, ...],
+    ) -> None:
+        """Preserve ``autograd.grad``'s default unused-input error."""
+        if not allow_unused_input and any(grad is None for grad in grad_inputs):
+            raise RuntimeError(
+                "One of the differentiated Tensors appears to not have been"
+                " used in the graph. Set allow_unused_input=True if this is"
+                " the desired behavior."
+            )
+
     fwd_graphs = [torch.cuda.CUDAGraph() for _ in range(len(callables))]
     bwd_graphs = [torch.cuda.CUDAGraph() for _ in range(len(callables))]
 
@@ -293,7 +341,7 @@ def _make_graphed_callables(
 
     def _run_warmup_forward(
         invocation_idx: int, callable_idx: int
-    ) -> list[Tensor]:
+    ) -> list[Tensor | None]:
         """Run one scheduled warmup forward and return its output leaves."""
         func = callables[callable_idx]
         args = _sample_args[invocation_idx]
@@ -308,27 +356,30 @@ def _make_graphed_callables(
     def _run_warmup_backward(
         invocation_idx: int,
         callable_idx: int,
-        outputs: list[Tensor],
+        outputs: list[Tensor | None],
     ) -> None:
         """Run one scheduled warmup backward for a prior forward."""
-        outputs_grad = tuple(output for output in outputs if output.requires_grad)
+        outputs_grad = tuple(
+            output
+            for output in outputs
+            if output is not None and output.requires_grad
+        )
         if not is_training or len(outputs_grad) == 0:
             return
         static_input_surface = per_callable_static_input_surfaces[invocation_idx]
         _run_capture_time_hooks(callable_idx, "backward_pre_hooks")
-        grad_inputs = torch.autograd.grad(
-            outputs=outputs_grad,
-            inputs=tuple(
-                input_tensor
-                for input_tensor in static_input_surface
-                if input_tensor.requires_grad
-            ),
-            grad_outputs=tuple(torch.empty_like(output) for output in outputs_grad),
-            only_inputs=True,
-            allow_unused=allow_unused_input,
+        inputs = tuple(
+            input_tensor
+            for input_tensor in static_input_surface
+            if input_tensor.requires_grad
         )
+        grad_outputs = tuple(torch.empty_like(output) for output in outputs_grad)
+        with _none_grad_context_wrapper(inputs):
+            torch.autograd.backward(outputs_grad, grad_tensors=grad_outputs)
+            grad_inputs = tuple(input_tensor.grad for input_tensor in inputs)
         _run_capture_time_hooks(callable_idx, "backward_hooks")
-        del grad_inputs, outputs_grad
+        _check_unused_grad_inputs(grad_inputs)
+        del grad_inputs, grad_outputs, inputs, outputs_grad
 
     # Note: if warmup/capture raises, the flag stays set — this matches
     # TransformerEngine's behavior (no try/finally there either); a failed
@@ -345,7 +396,7 @@ def _make_graphed_callables(
         for _ in range(num_warmup_iters):
             # TE PR #2831: each warmup iteration follows the same complete
             # schedule as capture instead of warming one invocation N times.
-            warmup_outputs: dict[int, list[Tensor]] = {}
+            warmup_outputs: dict[int, list[Tensor | None]] = {}
             fwd_idx = [0] * num_model_chunks
             bwd_idx = [0] * num_model_chunks
             for c_id in _order:
@@ -430,31 +481,40 @@ def _make_graphed_callables(
                 static_outputs = per_callable_static_outputs[per_callable_bwd_idx]
                 bwd_graph = bwd_graphs[per_callable_bwd_idx]
 
-                # For now, assumes all static_outputs require grad
+                # Preserve output slots, including None and tensors that do not
+                # require grad, so replay reconstructs the original pytree.
                 static_grad_outputs = tuple(
-                    torch.empty_like(o) if o.requires_grad else None
+                    torch.empty_like(o) if o is not None and o.requires_grad else None
                     for o in static_outputs
                 )
 
-                outputs_grad = tuple(o for o in static_outputs if o.requires_grad)
+                outputs_grad = tuple(
+                    o
+                    for o in static_outputs
+                    if o is not None and o.requires_grad
+                )
                 grad_inputs = None
                 if is_training and len(outputs_grad) > 0:
                     callable_idx = _prefix_num_layers[m_chunk] + l_no
                     _run_capture_time_hooks(callable_idx, "backward_pre_hooks")
-                    with _graph_context_wrapper(bwd_graph, pool=mempool):
-                        grad_inputs = torch.autograd.grad(
-                            outputs=outputs_grad,
-                            inputs=tuple(
-                                i for i in static_input_surface if i.requires_grad
-                            ),
-                            grad_outputs=tuple(
+                    inputs = tuple(
+                        i for i in static_input_surface if i.requires_grad
+                    )
+                    with _none_grad_context_wrapper(inputs), _graph_context_wrapper(
+                        bwd_graph, pool=mempool
+                    ):
+                        torch.autograd.backward(
+                            outputs_grad,
+                            grad_tensors=tuple(
                                 o for o in static_grad_outputs if o is not None
                             ),
-                            only_inputs=True,
-                            allow_unused=allow_unused_input,
                             retain_graph=retain_graph_in_backward,
                         )
+                        grad_inputs = tuple(
+                            input_tensor.grad for input_tensor in inputs
+                        )
                     _run_capture_time_hooks(callable_idx, "backward_hooks")
+                    _check_unused_grad_inputs(grad_inputs)
 
                 # Constructs a tuple suitable for returning from Graphed.backward:
                 # Pads out the actually-needed grads with Nones in gradient slots
@@ -512,14 +572,16 @@ def _make_graphed_callables(
         kwargs_spec: torch.utils._pytree.TreeSpec,
         output_unflatten_spec: torch.utils._pytree.TreeSpec,
         static_input_surface: tuple[Tensor, ...],
-        static_outputs: tuple[Tensor, ...],
+        static_outputs: tuple[Tensor | None, ...],
         static_grad_outputs: tuple[Tensor | None, ...],
         static_grad_inputs: tuple[Tensor | None, ...],
         returned_param_grad_clone_slots: tuple[bool, ...],
     ) -> Callable[..., object]:
         class Graphed(torch.autograd.Function):
             @staticmethod
-            def forward(ctx: object, *inputs: Tensor) -> tuple[Tensor, ...]:
+            def forward(
+                ctx: object, *inputs: Tensor
+            ) -> tuple[Tensor | None, ...]:
                 # At this stage, only user-input leaves may be new tensors.
                 for i in range(len_user_args):
                     if static_input_surface[i].data_ptr() != inputs[i].data_ptr():
@@ -529,11 +591,15 @@ def _make_graphed_callables(
                     raise AssertionError(
                         f"static_outputs must be tuple, got {type(static_outputs)}"
                     )
-                return tuple(o.detach() for o in static_outputs)
+                return tuple(
+                    o.detach() if o is not None else None for o in static_outputs
+                )
 
             @staticmethod
             @torch.autograd.function.once_differentiable
-            def backward(ctx: object, *grads: Tensor) -> tuple[Tensor, ...]:
+            def backward(
+                ctx: object, *grads: Tensor | None
+            ) -> tuple[Tensor | None, ...]:
                 if not is_training:
                     raise RuntimeError(
                         "This callable was graphed in inference mode"
@@ -691,7 +757,12 @@ def make_graphed_callables(
     v2.11.0 semantics). Enhancements are additive keyword arguments; a
     torch-native call sees identical behavior, except that callables that are
     all in inference mode are captured forward-only and mixed training and
-    inference tuples are rejected.
+    inference tuples are rejected. Capture-time backward uses
+    ``torch.autograd.backward`` and reads ``input.grad`` so activation
+    recomputation works inside a graphed callable. Accordingly, every
+    requires-grad sample input must be a leaf tensor or have ``retain_grad()``
+    enabled. Requires-grad tensors captured only by a closure are outside the
+    isolated static input surface and are unsupported.
 
     Each graphed callable's forward pass runs its source callable's
     forward CUDA work as a CUDA graph inside a single autograd node.

@@ -58,6 +58,7 @@ self-contained support domains are extracted.
 | C7 | lifetime-safe returned parameter gradients | TE PR #2937 @ `cd25689560dd3564cca44d89149ffc009c23153b` (Apache-2.0); public parameter renamed for release |
 | C8 | simplified capture-time hooks, global warmup hooks, and full-schedule warmup iterations | TE PR #2831 @ `9ad510399a71b2273a35f1caba9393ff771fcc82` plus TE v2.16 warmup hooks (Apache-2.0); project-reviewed single-argument hook contract |
 | C9 | `retain_graph_in_backward` capture policy | TE #1345 @ `a132ac499d3b388b6fe658dfda03829a06edc3c3` (Apache-2.0) |
+| C10 | backward-based gradient harvesting and `None` output leaves | TE #2518 @ `324be3324278723bd8f66196ed1ccac29b94bd7f` and TE #2657 @ `8ebb47e5997d4fbfe3c9fddfa5b40e6a268368d8` (Apache-2.0); project-owned strict unused-input checks and exception-safe gradient restoration |
 
 ## Recorded decisions
 
@@ -77,3 +78,5 @@ self-contained support domains are extracted.
 | Duplicate module objects in `callables` both drive the last graph and overwrite attributes | torch-native forward swap |
 | CPU sample tensors are not rejected before CUDA capture | torch-native validation behavior |
 | Negative `num_warmup_iters` values are accepted as an empty warmup range | torch-native range behavior |
+| Requires-grad sample inputs must be leaves or explicitly retain their gradients | TE #2518 backward-based harvesting reads `input.grad`; project-owned early diagnosis |
+| Requires-grad tensors captured only through a closure are outside the isolated static input surface | TE #2518 backward-based harvesting |
