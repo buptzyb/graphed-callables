@@ -10,6 +10,10 @@ from graphed_callables import (
     set_capture_end,
     set_capture_start,
 )
+from graphed_callables._buffers import (
+    _torch_dtype_to_np_typestr,
+    make_weak_ref,
+)
 from graphed_callables.graph import _none_grad_context_wrapper
 
 
@@ -71,6 +75,7 @@ def test_base_signature_matches_torch_native():
         ("capture_time_hooks", None),
         ("_order", None),
         ("_num_layers_per_chunk", None),
+        ("_reuse_graph_input_output_buffers", False),
     ]
     clone_parameter = ours.parameters["clone_param_grads_on_return"]
     assert clone_parameter.name == "clone_param_grads_on_return"
@@ -273,6 +278,38 @@ def test_order_sample_kwargs_are_per_invocation():
             sample_kwargs=({}, {}),
             _order=[1, 2, 1, 2, -2, -1, -2, -1],
         )
+
+
+def test_buffer_reuse_requires_explicit_order():
+    module = torch.nn.Linear(4, 4)
+    sample = torch.randn(2, 4, requires_grad=True)
+    with pytest.raises(ValueError, match="_order.*must be provided"):
+        make_graphed_callables(
+            module,
+            (sample,),
+            _reuse_graph_input_output_buffers=True,
+        )
+
+
+def test_buffer_reuse_requires_training_mode():
+    module = torch.nn.Linear(4, 4).eval()
+    sample_args = ((torch.randn(2, 4),),)
+    with pytest.raises(RuntimeError, match="only available in training"):
+        make_graphed_callables(
+            (module,),
+            sample_args,
+            _order=[1, -1],
+            _reuse_graph_input_output_buffers=True,
+        )
+
+
+def test_weak_ref_helper_validation_without_cuda():
+    cpu_tensor = torch.randn(2, 4)
+    assert make_weak_ref(cpu_tensor) is cpu_tensor
+    with pytest.raises(TypeError, match="Unsupported dtype"):
+        _torch_dtype_to_np_typestr(torch.float64)
+    with pytest.raises(TypeError, match="Invalid type object"):
+        make_weak_ref(object())
 
 
 def test_public_api_surface():

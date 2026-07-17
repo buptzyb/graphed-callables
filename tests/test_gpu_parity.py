@@ -1,9 +1,10 @@
 """C2 GPU-tier differential parity matrix vs torch.cuda.make_graphed_callables.
 
-The identity anchor: on the torch-native argument subset, graphed_callables
-must behave identically to the native implementation. Every case builds two
-weight-identical replicas, graphs one with each implementation, drives both
-with identical inputs, and compares outputs and all gradients bitwise.
+The identity anchor: outside explicitly documented extensions such as C12's
+unused-module-parameter filtering, graphed_callables must behave identically
+to the native implementation. Every case builds two weight-identical replicas,
+graphs one with each implementation, drives both with identical inputs, and
+compares outputs and all gradients bitwise.
 """
 
 import copy

@@ -43,6 +43,7 @@ self-contained support domains are extracted.
 |--------------|----------------|------------------|
 | `graph.py` | Public overloads and `make_graphed_callables`; TE-aligned `_make_graphed_callables` capture/order/replay spine | PyTorch v2.11 and TE v2.16 mappings below |
 | `_hooks.py` | Capture-time hook container types and validation | TE PR #2831 and TE v2.16 warmup hooks |
+| `_buffers.py` | Static-buffer weak-reference helpers | TE v2.16 `graph.py` (#1234) |
 
 ## Commit map
 
@@ -60,6 +61,7 @@ self-contained support domains are extracted.
 | C9 | `retain_graph_in_backward` capture policy | TE #1345 @ `a132ac499d3b388b6fe658dfda03829a06edc3c3` (Apache-2.0) |
 | C10 | backward-based gradient harvesting and `None` output leaves | TE #2518 @ `324be3324278723bd8f66196ed1ccac29b94bd7f` and TE #2657 @ `8ebb47e5997d4fbfe3c9fddfa5b40e6a268368d8` (Apache-2.0); project-owned strict unused-input checks and exception-safe gradient restoration |
 | C11 | multi-chunk, multi-microbatch `_order` scheduling | TE #575 @ `73f8d90fe4f642c1ae86d387cc51d47dc40e6c7b`, #1233 @ `ae393e81ea5816bc0e53af47cf49acc588394ba8`, and #1234 @ `64891899687dacb8293f8dc4ee786e16a47e1c02` as present in TE v2.16 (Apache-2.0); project-owned complete schedule validation and single-backbone no-order compatibility |
+| C12 | static input/output reuse, weak references, grad-output deduplication, and unused-parameter filtering | TE #1234 @ `64891899687dacb8293f8dc4ee786e16a47e1c02`, #1992 @ `e950ceb0ad5be6997a71f0e0c10c9e4a3786d692`, #2018 @ `06947e87b5511f8ad69ccd00286de9227f0fad24`, and #2426 @ `50352325811043208f5b2a5edbb941ca560df2d0` (Apache-2.0); project-owned pytree-compatible reuse signatures, flattened-output slot guards, and full-schedule parameter-set stability check |
 
 ## Recorded decisions
 
@@ -82,3 +84,7 @@ self-contained support domains are extracted.
 | Requires-grad sample inputs must be leaves or explicitly retain their gradients | TE #2518 backward-based harvesting reads `input.grad`; project-owned early diagnosis |
 | Requires-grad tensors captured only through a closure are outside the isolated static input surface | TE #2518 backward-based harvesting |
 | Explicit-order graphed invocations must be replayed in the same schedule used for capture | TE v2.16 shared-pool ordered capture contract |
+| Existing aliases in sampled tensors share a static buffer even when explicit reuse is disabled | torch-native static input behavior |
+| Reuse signatures omit tensor stride and `requires_grad`; compatible invocations must agree on both | TE #1234 sample signature |
+| Weak-reference reconstruction supports TE v2.16's limited dtype set and assumes contiguous storage | TE v2.16 `make_weak_ref` contract |
+| `num_warmup_iters=0` cannot discover and remove unused module parameters from the autograd input surface | TE #1234 first-warmup filtering |

@@ -7,7 +7,7 @@ This is a standalone repository maintained as two stacked branches:
 - **`core`** is the pure-PyTorch base and never imports TransformerEngine.
 - **`te`** builds on `core` with optional TE-parity integrations.
 
-**Status:** C11 core with validated multi-chunk scheduling plus
+**Status:** C12 core with validated static-buffer lifetime reuse plus
 byte-pinned PyTorch v2.11 and TransformerEngine v2.16 reference snapshots.
 See `PROVENANCE.md` for the upstream baselines and commit map.
 
@@ -40,6 +40,12 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
   chunk-major layout for multi-chunk, multi-microbatch schedules. Explicit
   schedules return one graphed function per invocation without replacing the
   original module forwards.
+- `_reuse_graph_input_output_buffers=True` reuses schedule-compatible static
+  inputs, deduplicates grad-output buffers, and weak-references graph-owned
+  outputs and grad inputs after their capture lifetimes. The first complete
+  warmup schedule removes unused parameters from the custom autograd input
+  surface; later schedules must observe the same parameter set, so unused
+  hooks are not spuriously called with `None`.
 
 ## Source layout
 
@@ -47,11 +53,12 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
   TE-aligned `_make_graphed_callables`, and the complete ordered capture/replay
   spine.
 - `_hooks.py` owns capture-time hook containers and validation.
+- `_buffers.py` owns static-buffer weak-reference helpers.
 
 ## Roadmap
 
 - **`core`** — planned generic enhancements on the PyTorch `v2.11.0` baseline:
-  static buffer reuse, replay stream/event control, graph `reset()`.
+  replay stream/event control and graph `reset()`.
 - **`te`** — planned TE-parity stack: `backward_dw` (import-free protocol), FP8/FP4
   recipe options, TE RNG tracker, TE module-state save/restore.
 

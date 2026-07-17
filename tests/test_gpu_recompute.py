@@ -140,7 +140,7 @@ def test_unused_user_input_still_rejected(num_warmup_iters):
 
 
 @cuda_only
-def test_unused_parameter_still_rejected():
+def test_unused_parameter_is_filtered_without_triggering_hook():
     class Module(torch.nn.Module):
         def __init__(self):
             super().__init__()
@@ -150,9 +150,19 @@ def test_unused_parameter_still_rejected():
         def forward(self, value):
             return self.linear(value)
 
+    module = Module().cuda()
+    hook_grads = []
+    module.unused.register_hook(hook_grads.append)
     sample = torch.randn(4, 16, device="cuda", requires_grad=True)
-    with pytest.raises(RuntimeError, match="allow_unused_input=True"):
-        make_graphed_callables(Module().cuda(), (sample,))
+    graphed = make_graphed_callables(module, (sample,))
+
+    assert module.unused.grad is None
+    assert hook_grads == []
+    replay_input = torch.randn_like(sample, requires_grad=True)
+    graphed(replay_input).sum().backward()
+    assert replay_input.grad is not None
+    assert module.unused.grad is None
+    assert hook_grads == []
 
 
 @cuda_only

@@ -16,6 +16,8 @@ from typing import overload, TYPE_CHECKING, TypeAlias, TypeVar, Union
 import torch
 from torch import Tensor
 
+from ._buffers import make_weak_ref
+
 from ._hooks import _CaptureTimeHooks, _canonicalize_capture_time_hooks
 
 if TYPE_CHECKING:
@@ -121,6 +123,7 @@ def make_graphed_callables(
     capture_time_hooks: list[_CaptureTimeHooks | None] | None = None,
     _order: list[int] | None = None,
     _num_layers_per_chunk: int | list[int] | None = None,
+    _reuse_graph_input_output_buffers: bool = False,
 ) -> _ModuleOrCallable: ...
 
 
@@ -139,6 +142,7 @@ def make_graphed_callables(
     capture_time_hooks: list[_CaptureTimeHooks | None] | None = None,
     _order: list[int] | None = None,
     _num_layers_per_chunk: int | list[int] | None = None,
+    _reuse_graph_input_output_buffers: bool = False,
 ) -> tuple[_ModuleOrCallable, ...]: ...
 
 
@@ -156,6 +160,7 @@ def _make_graphed_callables(
     capture_time_hooks: list[_CaptureTimeHooks | None] | None = None,
     _order: list[int] | None = None,
     _num_layers_per_chunk: int | list[int] | None = None,
+    _reuse_graph_input_output_buffers: bool = False,
 ) -> _ModuleOrCallable | tuple[_ModuleOrCallable, ...]:
     """Helper method for `make_graphed_callables`."""
     if torch.is_autocast_enabled() and torch.is_autocast_cache_enabled():
@@ -339,6 +344,113 @@ def _make_graphed_callables(
         isinstance(key, str) for kwargs in _sample_kwargs for key in kwargs
     ):
         raise TypeError("sample_kwargs keys must all be strings.")
+
+    # Static input reuse follows the TE #1234 schedule-lifetime queue. A
+    # backward makes one microbatch worth of a chunk's samples available; a
+    # later compatible forward may then point at those same input tensors.
+    # Include pytree structure in the project-owned signature so C6 nested
+    # kwargs cannot be aliased to a structurally different invocation.
+    if _reuse_graph_input_output_buffers:
+        if order_was_none:
+            raise ValueError(
+                "`_order` must be provided when "
+                "`_reuse_graph_input_output_buffers` is True."
+            )
+        if not is_training:
+            raise RuntimeError(
+                "`_reuse_graph_input_output_buffers` is only available in "
+                "training mode."
+            )
+
+        def _tensor_signature(tensor: Tensor) -> tuple[object, ...]:
+            return (tensor.shape, tensor.dtype, tensor.layout)
+
+        def _sample_signature(
+            args: tuple[Tensor, ...], kwargs: dict[str, object]
+        ) -> tuple[object, ...]:
+            arg_leaves, arg_spec = torch.utils._pytree.tree_flatten(args)
+            kwarg_entries = []
+            for key in sorted(kwargs):
+                kwarg_leaves, kwarg_spec = torch.utils._pytree.tree_flatten(
+                    kwargs[key]
+                )
+                if not all(isinstance(leaf, Tensor) for leaf in kwarg_leaves):
+                    raise AssertionError(
+                        "In the beta API, sample_args and sample_kwargs for "
+                        "each callable must contain only Tensors. Other types "
+                        "are not allowed."
+                    )
+                kwarg_entries.append(
+                    (
+                        key,
+                        repr(kwarg_spec),
+                        tuple(_tensor_signature(leaf) for leaf in kwarg_leaves),
+                    )
+                )
+            if not all(isinstance(leaf, Tensor) for leaf in arg_leaves):
+                raise AssertionError(
+                    "In the beta API, sample_args and sample_kwargs for each "
+                    "callable must contain only Tensors. Other types are not "
+                    "allowed."
+                )
+            return (
+                repr(arg_spec),
+                tuple(_tensor_signature(leaf) for leaf in arg_leaves),
+                tuple(kwarg_entries),
+            )
+
+        sample_args_mut = list(_sample_args)
+        sample_kwargs_mut = list(_sample_kwargs)
+        forward_sample_queues: dict[
+            int, list[tuple[tuple[object, ...], int]]
+        ] = {}
+        consumed_sample_queues: dict[
+            tuple[object, ...], list[int]
+        ] = {}
+        forward_indices = [0] * num_model_chunks
+        for chunk_id in _order:
+            model_chunk = abs(chunk_id) - 1
+            if chunk_id > 0:
+                sample_start_idx = (
+                    _prefix_num_layers[model_chunk] * num_microbatches
+                    + forward_indices[model_chunk]
+                    * _num_layers_per_chunk[model_chunk]
+                )
+                forward_sample_indices = range(
+                    sample_start_idx,
+                    sample_start_idx + _num_layers_per_chunk[model_chunk],
+                )
+                chunk_queue = forward_sample_queues.setdefault(model_chunk, [])
+                for invocation_idx in forward_sample_indices:
+                    sample_key = _sample_signature(
+                        sample_args_mut[invocation_idx],
+                        sample_kwargs_mut[invocation_idx],
+                    )
+                    chunk_queue.append((sample_key, invocation_idx))
+                    consumed_queue = consumed_sample_queues.get(sample_key)
+                    if consumed_queue:
+                        reuse_idx = consumed_queue.pop(0)
+                        sample_args_mut[invocation_idx] = sample_args_mut[
+                            reuse_idx
+                        ]
+                        sample_kwargs_mut[invocation_idx] = sample_kwargs_mut[
+                            reuse_idx
+                        ]
+                forward_indices[model_chunk] += 1
+            else:
+                chunk_queue = forward_sample_queues.get(model_chunk, [])
+                num_consumed = min(
+                    len(chunk_queue), _num_layers_per_chunk[model_chunk]
+                )
+                for sample_key, invocation_idx in chunk_queue[:num_consumed]:
+                    consumed_sample_queues.setdefault(sample_key, []).append(
+                        invocation_idx
+                    )
+                forward_sample_queues[model_chunk] = chunk_queue[num_consumed:]
+
+        _sample_args = tuple(sample_args_mut)
+        _sample_kwargs = tuple(sample_kwargs_mut)
+
     per_callable_kwargs_keys = [list(kwargs) for kwargs in _sample_kwargs]
     per_callable_capture_time_hooks = _canonicalize_capture_time_hooks(
         len(callables), capture_time_hooks
@@ -411,6 +523,10 @@ def _make_graphed_callables(
         flatten_sample_args[i] + per_callable_module_params[i]
         for i in range(len(_sample_args))
     ]
+    # Capture will use a parameter-filtered surface after the first complete
+    # warmup schedule.  Keep the original full surfaces for every warmup so a
+    # later iteration cannot silently change which parameters participate.
+    warmup_static_input_surfaces = tuple(per_callable_static_input_surfaces)
 
     # Backward-based harvesting reads ``input.grad``. Autograd only populates
     # that field for leaves, or for non-leaves on which retain_grad() was
@@ -431,14 +547,41 @@ def _make_graphed_callables(
 
     def _check_unused_grad_inputs(
         grad_inputs: tuple[Tensor | None, ...],
+        num_required_grad_user_inputs: int,
     ) -> None:
-        """Preserve ``autograd.grad``'s default unused-input error."""
-        if not allow_unused_input and any(grad is None for grad in grad_inputs):
+        """Preserve the unused-input error for the user-provided surface.
+
+        C12 deliberately excludes module parameters: TE #1234 removes
+        no-gradient parameters after the first complete warmup schedule
+        instead of rejecting a module that owns one.
+        """
+        if not allow_unused_input and any(
+            grad is None
+            for grad in grad_inputs[:num_required_grad_user_inputs]
+        ):
             raise RuntimeError(
                 "One of the differentiated Tensors appears to not have been"
                 " used in the graph. Set allow_unused_input=True if this is"
                 " the desired behavior."
             )
+
+    def _returned_param_grad_clone_slots(
+        static_grad_inputs: tuple[Tensor | None, ...],
+        module_params: tuple[torch.nn.Parameter, ...],
+    ) -> tuple[bool, ...]:
+        """Identify returned parameter gradients that require safe clones."""
+        if not clone_param_grads_on_return:
+            return (False,) * len(static_grad_inputs)
+        module_param_start = len(static_grad_inputs) - len(module_params)
+        return tuple(
+            index >= module_param_start
+            and not getattr(
+                module_params[index - module_param_start],
+                "skip_backward_post_hook",
+                False,
+            )
+            for index in range(len(static_grad_inputs))
+        )
 
     fwd_graphs = [torch.cuda.CUDAGraph() for _ in _sample_args]
     bwd_graphs = [torch.cuda.CUDAGraph() for _ in _sample_args]
@@ -478,6 +621,7 @@ def _make_graphed_callables(
         invocation_idx: int,
         callable_idx: int,
         outputs: list[Tensor | None],
+        warmup_iter: int,
     ) -> None:
         """Run one scheduled warmup backward for a prior forward."""
         outputs_grad = tuple(
@@ -487,7 +631,13 @@ def _make_graphed_callables(
         )
         if not is_training or len(outputs_grad) == 0:
             return
-        static_input_surface = per_callable_static_input_surfaces[invocation_idx]
+        static_input_surface = warmup_static_input_surfaces[invocation_idx]
+        num_required_grad_user_inputs = sum(
+            input_tensor.requires_grad
+            for input_tensor in static_input_surface[
+                : per_callable_len_user_args[invocation_idx]
+            ]
+        )
         _run_capture_time_hooks(callable_idx, "backward_pre_hooks")
         inputs = tuple(
             input_tensor
@@ -499,7 +649,34 @@ def _make_graphed_callables(
             torch.autograd.backward(outputs_grad, grad_tensors=grad_outputs)
             grad_inputs = tuple(input_tensor.grad for input_tensor in inputs)
         _run_capture_time_hooks(callable_idx, "backward_hooks")
-        _check_unused_grad_inputs(grad_inputs)
+        _check_unused_grad_inputs(grad_inputs, num_required_grad_user_inputs)
+
+        # TE #1234: unused module parameters must not remain inputs of the
+        # custom autograd Function, or replay would spuriously invoke their
+        # hooks with None. Discover the participating subset during the first
+        # complete schedule, then require exactly that subset in later ones.
+        module_params_with_grad = tuple(
+            input_tensor
+            for input_index, input_tensor in enumerate(inputs)
+            if input_index >= num_required_grad_user_inputs
+            and grad_inputs[input_index] is not None
+        )
+        expected_module_params = per_callable_module_params[invocation_idx]
+        if warmup_iter == 0:
+            per_callable_module_params[invocation_idx] = module_params_with_grad
+            per_callable_static_input_surfaces[invocation_idx] = (
+                flatten_sample_args[invocation_idx] + module_params_with_grad
+            )
+        elif len(module_params_with_grad) != len(expected_module_params) or any(
+            actual is not expected
+            for actual, expected in zip(
+                module_params_with_grad, expected_module_params
+            )
+        ):
+            raise RuntimeError(
+                "The module parameter set used by warmup changed after the "
+                "first complete schedule."
+            )
         del grad_inputs, grad_outputs, inputs, outputs_grad
 
     # Note: if warmup/capture raises, the flag stays set — this matches
@@ -514,7 +691,7 @@ def _make_graphed_callables(
     with torch.cuda.stream(torch.cuda.Stream()):
         if pre_warmup_hook is not None:
             pre_warmup_hook()
-        for _ in range(num_warmup_iters):
+        for warmup_iter in range(num_warmup_iters):
             # TE PR #2831: each warmup iteration follows the same complete
             # schedule as capture instead of warming one invocation N times.
             warmup_outputs: dict[int, list[Tensor | None]] = {}
@@ -547,7 +724,9 @@ def _make_graphed_callables(
                             f" microbatch {bwd_idx[m_chunk]} is scheduled before"
                             " its forward."
                         )
-                    _run_warmup_backward(invocation_idx, callable_idx, outputs)
+                    _run_warmup_backward(
+                        invocation_idx, callable_idx, outputs, warmup_iter
+                    )
                     del outputs
                 bwd_idx[m_chunk] += 1
             if warmup_outputs:
@@ -565,6 +744,13 @@ def _make_graphed_callables(
     per_callable_output_unflatten_spec: list = [None] * len(_sample_args)
     per_callable_static_grad_outputs: list = [None] * len(_sample_args)
     per_callable_static_grad_inputs: list = [None] * len(_sample_args)
+    per_callable_clone_slots: list[tuple[bool, ...] | None] = [None] * len(
+        _sample_args
+    )
+    static_grad_outputs_by_signature: dict[
+        tuple[tuple[object, ...], ...], tuple[Tensor | None, ...]
+    ] = {}
+    previous_chunk_last_callable_bwd_idx: int | None = None
     fwd_idx = [0] * num_model_chunks
     bwd_idx = [0] * num_model_chunks
     for c_id in _order:
@@ -598,6 +784,7 @@ def _make_graphed_callables(
             # Capture backward graphs for chunk -c_id-1, microbatch bwd_idx,
             # layers in reverse.
             m_chunk = -c_id - 1
+            previous_per_callable_bwd_idx: int | None = None
             for l_no in reversed(range(_num_layers_per_chunk[m_chunk])):
                 per_callable_bwd_idx = _invocation_idx(
                     m_chunk, bwd_idx[m_chunk], l_no
@@ -614,12 +801,42 @@ def _make_graphed_callables(
                     )
                 bwd_graph = bwd_graphs[per_callable_bwd_idx]
 
-                # Preserve output slots, including None and tensors that do not
-                # require grad, so replay reconstructs the original pytree.
-                static_grad_outputs = tuple(
-                    torch.empty_like(o) if o is not None and o.requires_grad else None
-                    for o in static_outputs
+                # Preserve output slots, including None and tensors that do
+                # not require grad. Under reuse, grad outputs with identical
+                # flattened slot signatures share buffers (TE #1992). Slot
+                # markers prevent unrelated output pytrees from colliding.
+                grad_output_signature = tuple(
+                    ("none",)
+                    if output is None
+                    else (
+                        "grad",
+                        output.shape,
+                        output.dtype,
+                        output.layout,
+                    )
+                    if output.requires_grad
+                    else ("no_grad",)
+                    for output in static_outputs
                 )
+                if (
+                    _reuse_graph_input_output_buffers
+                    and grad_output_signature
+                    in static_grad_outputs_by_signature
+                ):
+                    static_grad_outputs = static_grad_outputs_by_signature[
+                        grad_output_signature
+                    ]
+                else:
+                    static_grad_outputs = tuple(
+                        torch.empty_like(output)
+                        if output is not None and output.requires_grad
+                        else None
+                        for output in static_outputs
+                    )
+                    if _reuse_graph_input_output_buffers:
+                        static_grad_outputs_by_signature[
+                            grad_output_signature
+                        ] = static_grad_outputs
 
                 outputs_grad = tuple(
                     o
@@ -630,6 +847,12 @@ def _make_graphed_callables(
                 if is_training and len(outputs_grad) > 0:
                     callable_idx = _callable_idx(m_chunk, l_no)
                     _run_capture_time_hooks(callable_idx, "backward_pre_hooks")
+                    num_required_grad_user_inputs = sum(
+                        input_tensor.requires_grad
+                        for input_tensor in static_input_surface[
+                            : per_callable_len_user_args[per_callable_bwd_idx]
+                        ]
+                    )
                     inputs = tuple(
                         i for i in static_input_surface if i.requires_grad
                     )
@@ -647,7 +870,9 @@ def _make_graphed_callables(
                             input_tensor.grad for input_tensor in inputs
                         )
                     _run_capture_time_hooks(callable_idx, "backward_hooks")
-                    _check_unused_grad_inputs(grad_inputs)
+                    _check_unused_grad_inputs(
+                        grad_inputs, num_required_grad_user_inputs
+                    )
 
                 # Constructs a tuple suitable for returning from Graphed.backward:
                 # Pads out the actually-needed grads with Nones in gradient slots
@@ -667,33 +892,66 @@ def _make_graphed_callables(
                 per_callable_static_grad_inputs[per_callable_bwd_idx] = tuple(
                     static_grad_inputs
                 )
+                clone_slots = _returned_param_grad_clone_slots(
+                    per_callable_static_grad_inputs[per_callable_bwd_idx],
+                    per_callable_module_params[per_callable_bwd_idx],
+                )
+                per_callable_clone_slots[
+                    per_callable_bwd_idx
+                ] = clone_slots
+
+                # Once capture has consumed these graph-owned tensors, retain
+                # only non-owning views so the shared pool may recycle their
+                # allocations (TE #1234 with #2018/#2426 lifetime fixes).
+                if _reuse_graph_input_output_buffers:
+                    per_callable_static_outputs[
+                        per_callable_bwd_idx
+                    ] = make_weak_ref(
+                        per_callable_static_outputs[per_callable_bwd_idx]
+                    )
+
+                    static_grad_inputs_for_invocation = (
+                        per_callable_static_grad_inputs[
+                            per_callable_bwd_idx
+                        ]
+                    )
+                    per_callable_static_grad_inputs[
+                        per_callable_bwd_idx
+                    ] = tuple(
+                        make_weak_ref(grad_input)
+                        if clone_slots[index] and grad_input is not None
+                        else grad_input
+                        for index, grad_input in enumerate(
+                            static_grad_inputs_for_invocation
+                        )
+                    )
+
+                    if previous_per_callable_bwd_idx is not None:
+                        previous_idx = previous_per_callable_bwd_idx
+                        per_callable_static_grad_inputs[
+                            previous_idx
+                        ] = make_weak_ref(
+                            per_callable_static_grad_inputs[previous_idx]
+                        )
+                    previous_per_callable_bwd_idx = per_callable_bwd_idx
+
+                    if l_no == 0:
+                        if previous_chunk_last_callable_bwd_idx is not None:
+                            previous_idx = (
+                                previous_chunk_last_callable_bwd_idx
+                            )
+                            per_callable_static_grad_inputs[
+                                previous_idx
+                            ] = make_weak_ref(
+                                per_callable_static_grad_inputs[previous_idx]
+                            )
+                        previous_chunk_last_callable_bwd_idx = (
+                            per_callable_bwd_idx
+                        )
             bwd_idx[m_chunk] += 1
     # Now for every per_callable list, per_callable_*[i] holds the stuff for the ith callable.
 
     set_capture_end()
-
-    def _returned_param_grad_clone_slots(
-        static_grad_inputs: tuple[Tensor | None, ...],
-        module_params: tuple[torch.nn.Parameter, ...],
-    ) -> tuple[bool, ...]:
-        """Identify returned parameter gradients that require lifetime-safe clones.
-
-        TE PR #2937: AccumulateGrad may install a returned parameter gradient
-        directly as ``param.grad``. Returning the static CUDA-graph buffer would
-        let a later replay silently overwrite a gradient the caller retained.
-        """
-        if not clone_param_grads_on_return:
-            return (False,) * len(static_grad_inputs)
-        module_param_start = len(static_grad_inputs) - len(module_params)
-        return tuple(
-            index >= module_param_start
-            and not getattr(
-                module_params[index - module_param_start],
-                "skip_backward_post_hook",
-                False,
-            )
-            for index in range(len(static_grad_inputs))
-        )
 
     def make_graphed_autograd_function(
         fwd_graph: torch.cuda.CUDAGraph,
@@ -835,8 +1093,11 @@ def _make_graphed_callables(
             per_callable_static_outputs[i],
             per_callable_static_grad_outputs[i],
             per_callable_static_grad_inputs[i],
-            _returned_param_grad_clone_slots(
-                per_callable_static_grad_inputs[i], per_callable_module_params[i]
+            per_callable_clone_slots[i]
+            if per_callable_clone_slots[i] is not None
+            else _returned_param_grad_clone_slots(
+                per_callable_static_grad_inputs[i],
+                per_callable_module_params[i],
             ),
         )
 
@@ -889,14 +1150,16 @@ def make_graphed_callables(
     capture_time_hooks: list[_CaptureTimeHooks | None] | None = None,
     _order: list[int] | None = None,
     _num_layers_per_chunk: int | list[int] | None = None,
+    _reuse_graph_input_output_buffers: bool = False,
 ) -> _ModuleOrCallable | tuple[_ModuleOrCallable, ...]:
     r"""Accept callables (functions or :class:`nn.Module<torch.nn.Module>`\ s) and returns graphed versions.
 
     Drop-in superset of :func:`torch.cuda.make_graphed_callables` (PyTorch
     v2.11.0 semantics). Enhancements are additive keyword arguments; a
     torch-native call sees identical behavior, except that callables that are
-    all in inference mode are captured forward-only and mixed training and
-    inference tuples are rejected. Capture-time backward uses
+    all in inference mode are captured forward-only, mixed training and
+    inference tuples are rejected, and unused module parameters discovered by
+    warmup are removed instead of treated as unused user inputs. Capture-time backward uses
     ``torch.autograd.backward`` and reads ``input.grad`` so activation
     recomputation works inside a graphed callable. Accordingly, every
     requires-grad sample input must be a leaf tensor or have ``retain_grad()``
@@ -964,6 +1227,12 @@ def make_graphed_callables(
         _num_layers_per_chunk (int or list of int, optional): Number of callable layers
             in each model chunk. A single integer applies to every chunk. If omitted,
             layers are derived as an equal split from ``sample_args`` and ``_order``.
+        _reuse_graph_input_output_buffers (bool): Reuse compatible static input
+            buffers after their scheduled backward has consumed them, deduplicate
+            grad-output buffers by signature, and weak-reference graph-owned outputs
+            and grad inputs once their capture-time lifetimes end. This requires an
+            explicit ``_order`` and training mode, and replay must follow the captured
+            schedule so aliased buffers are consumed before reuse. Default: ``False``.
 
     .. note::
         The ``requires_grad`` state of each Tensor leaf in ``sample_args`` and
@@ -1001,6 +1270,18 @@ def make_graphed_callables(
         All module callables must be in the same training state. If they are all in evaluation
         mode, only their forward graphs are captured and calling backward on a graphed result
         raises an inference-mode error. A plain Python callable counts as training.
+
+    .. note::
+        With at least one warmup iteration, the first complete schedule determines which
+        module parameters receive gradients; later warmup schedules must produce the same
+        parameter set. Unused parameters are removed from the graphed autograd input surface.
+        With zero warmup iterations that participation cannot be discovered, so unused-parameter
+        hooks may observe the inherited custom-autograd ``None`` gradient behavior.
+
+    .. warning::
+        Static buffer reuse inherits TE v2.16's non-owning CUDA-array-interface contract:
+        reuse signatures do not include stride or ``requires_grad``, and weak-reference
+        reconstruction supports only the documented TE dtype set and contiguous storage.
     """
 
     return _make_graphed_callables(
@@ -1017,4 +1298,5 @@ def make_graphed_callables(
         capture_time_hooks=capture_time_hooks,
         _order=_order,
         _num_layers_per_chunk=_num_layers_per_chunk,
+        _reuse_graph_input_output_buffers=_reuse_graph_input_output_buffers,
     )
