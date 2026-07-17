@@ -7,8 +7,8 @@ This is a standalone repository maintained as two stacked branches:
 - **`core`** is the pure-PyTorch base and never imports TransformerEngine.
 - **`te`** builds on `core` with optional TE-parity integrations.
 
-**Status:** B0 optional-TE boundary stacked on the complete C0-C14 core,
-with byte-pinned PyTorch v2.11 and TransformerEngine v2.16 references.
+**Status:** B0-B1 TE stack on the complete C0-C14 core, with byte-pinned
+PyTorch v2.11 and TransformerEngine v2.16 references.
 See `PROVENANCE.md` for the upstream baselines and commit map.
 
 ## Implemented in `core`
@@ -60,6 +60,19 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
 - TE is imported lazily only when a TE-specific feature asks for it. Missing,
   incompatible, or broken TE installations fail at that boundary with an
   actionable message; every core feature remains available without TE.
+- Modules exposing the import-free `need_backward_dw()` / `backward_dw()`
+  protocol receive a separately captured delayed weight-gradient graph. An
+  explicit `_order` schedules each graph with a negative half-step after its
+  matching backward and before that chunk's next backward; `_order=None` uses
+  the same ordered backbone and captures wgrad immediately after dgrad. Fused
+  containers are discovered via
+  `_module_groups[*]._basic_ops`, replay retriggers Python accumulation/reduction
+  hooks, buffer-reuse scheduling skips half-steps, and `reset()` releases the
+  forward, backward, and wgrad graphs together. Delayed-wgrad modules require at
+  least one warmup iteration so protocol discovery and eager wgrad flush can run.
+  Every explicit warmup iteration executes `backward_dw()` only at its real
+  fractional schedule step; the synthetic no-order path keeps the immediate
+  post-backward compatibility behavior.
 
 ## Source layout
 
@@ -73,8 +86,8 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
 ## Branches
 
 - **`core`** — complete pure-PyTorch C0-C14 stack.
-- **`te`** — B0 is implemented here; B1-B4 add import-free `backward_dw`,
-  FP8/quantization options, TE RNG tracking, and TE module-state preservation.
+- **`te`** — B0-B1 are implemented here; B2-B4 add FP8/quantization options,
+  TE RNG tracking, and TE module-state preservation.
 
 ## Install
 

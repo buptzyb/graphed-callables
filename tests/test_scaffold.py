@@ -1,7 +1,8 @@
 """C0/B0 guards for base-install independence from optional TE support."""
 
-import importlib
+import os
 import pathlib
+import subprocess
 import sys
 
 try:
@@ -14,9 +15,28 @@ SRC = ROOT / "src"
 
 
 def test_import_without_te():
-    mod = importlib.import_module("graphed_callables")
-    assert mod.__version__
-    assert not any(m.startswith("transformer_engine") for m in sys.modules)
+    # Run this boundary check in a fresh interpreter. TE integration tests may
+    # legitimately have imported TransformerEngine earlier in this pytest
+    # process, which must not weaken or invalidate the core-import assertion.
+    pythonpath = os.pathsep.join(
+        path for path in (str(SRC), os.environ.get("PYTHONPATH")) if path
+    )
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import graphed_callables as mod; "
+            "assert mod.__version__; "
+            "assert not any(name.startswith('transformer_engine') "
+            "for name in sys.modules)",
+        ],
+        cwd=ROOT,
+        env={**os.environ, "PYTHONPATH": pythonpath},
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
 
 
 def test_no_te_tokens_in_core_source():

@@ -214,8 +214,10 @@ def _ordered_validation_inputs(num_samples=4):
     [
         ((1, 2, -2, -1), TypeError, "must be a list"),
         ([], ValueError, "must not be empty"),
-        ([1.5, 2, -2, -1], ValueError, "only non-zero integers"),
-        ([True, 2, -2, -1], ValueError, "only non-zero integers"),
+        ([1.5, 2, -2, -1], ValueError, "negative wgrad half-steps"),
+        ([True, 2, -2, -1], ValueError, "finite, non-zero numbers"),
+        ([float("inf"), 2, -2, -1], ValueError, "finite, non-zero numbers"),
+        ([1, 2, -2.25, -1], ValueError, "negative wgrad half-steps"),
         ([1, 0, -1, 0], ValueError, "must be non-zero"),
         ([-1, -1], ValueError, "at least one forward"),
         ([1, -2], ValueError, "chunk ids must be within"),
@@ -234,6 +236,27 @@ def test_order_requires_tuple_callables():
     sample = (torch.randn(2, 4, requires_grad=True),)
     with pytest.raises(ValueError, match="requires a tuple of callables"):
         make_graphed_callables(module, sample, _order=[1, -1])
+
+
+def test_wgrad_half_step_schedule_boundaries_before_cuda():
+    modules, sample_args = _ordered_validation_inputs()
+    half_step_order = [1, 2, -2, -2.5, -1, -1.5]
+    with pytest.raises(ValueError, match="must be provided.*half-steps"):
+        make_graphed_callables(modules, sample_args, _order=half_step_order)
+    with pytest.raises(ValueError, match="exactly one layer"):
+        make_graphed_callables(
+            modules,
+            sample_args,
+            _order=half_step_order,
+            _num_layers_per_chunk=[2, 1],
+        )
+    with pytest.raises(RuntimeError, match="training mode.*backward_dw"):
+        make_graphed_callables(
+            tuple(module.eval() for module in modules),
+            sample_args,
+            _order=half_step_order,
+            _num_layers_per_chunk=[1, 1],
+        )
 
 
 def test_order_sample_and_layer_dimensions_are_validated():

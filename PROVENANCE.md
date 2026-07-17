@@ -71,6 +71,7 @@ self-contained support domains are extracted.
 | Commit | Adds | Source |
 |--------|------|--------|
 | B0 | version-bounded `[te]` extra, lazy import, and fail-fast adapter | project-owned (BSD-3-Clause); compatibility target is official TE v2.16 |
+| B1 | import-free delayed `backward_dw` graphs, half-step order, fused-container discovery, replay hooks, and reset integration | TE #1948 @ `6273cede50f50f6e48314fddb9d22da2d16ef871`, #1951 @ `e0204fbbe0ee048d8372e1f7fe17adcf6da3fdc9`, #2376 @ `b3c25057405fc35d10be8109b635696e341ccf86`, and #2614 @ `2894e4931cfafe767018a94bade958f046ad635d` as present in TE v2.16 (Apache-2.0); project-owned duck-typed boundary, stricter one-to-one schedule diagnostics, and fractional warmup half-steps completing PR #2831 @ `9ad510399a71b2273a35f1caba9393ff771fcc82` |
 
 ## Recorded decisions
 
@@ -100,3 +101,6 @@ self-contained support domains are extracted.
 | `cuda_graph_stream` and `cuda_graph_event` are reserved for replay control and cannot be sampled callable kwargs; cross-boundary event synchronization requires an event created with `external=True` and recorded inside the graph | TE #2435 reserved-kwarg protocol and external-event contract; project-owned early error |
 | Resetting and then recapturing a module graphed without explicit `_order` is unsupported because its `forward` remains the retired graph wrapper | torch-native forward replacement plus TE #2367 reset attachment |
 | The attached `reset` attribute shadows a module method with the same name | TE #2367 attribute attachment |
+| Buffer reuse can overwrite a shared grad-output buffer if another backward is captured between a dgrad and its wgrad half-step | TE #2376 half-step schedule composed with TE #1992 grad-output deduplication |
+| A module captured in training and later driven in evaluation can retain delayed-wgrad state from the training graph | TE forward-wrapper training-state behavior plus TE #1948 |
+| The attached `backward_dw` attribute shadows a module method with the same name | TE #1948 attribute attachment |

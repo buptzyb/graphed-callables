@@ -1,7 +1,9 @@
 """B0 tests for the lazy, version-gated optional TE boundary."""
 
 import importlib
+import os
 import pathlib
+import subprocess
 import sys
 from importlib import metadata
 from types import ModuleType
@@ -31,7 +33,28 @@ def test_te_extra_is_optional_and_version_bounded():
     assert project["project"]["optional-dependencies"]["te"] == [
         "transformer-engine[pytorch]>=2.16,<2.17"
     ]
-    assert not any(name.startswith("transformer_engine") for name in sys.modules)
+    # Verify laziness in a fresh interpreter so the result is independent of
+    # whether an earlier TE integration test imported the optional runtime.
+    pythonpath = os.pathsep.join(
+        path
+        for path in (str(ROOT / "src"), os.environ.get("PYTHONPATH"))
+        if path
+    )
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import graphed_callables; "
+            "assert not any(name.startswith('transformer_engine') "
+            "for name in sys.modules)",
+        ],
+        cwd=ROOT,
+        env={**os.environ, "PYTHONPATH": pythonpath},
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
 
 
 def test_absent_te_reports_install_action(monkeypatch):
