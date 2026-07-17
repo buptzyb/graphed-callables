@@ -7,7 +7,7 @@ This is a standalone repository maintained as two stacked branches:
 - **`core`** is the pure-PyTorch base and never imports TransformerEngine.
 - **`te`** builds on `core` with optional TE-parity integrations.
 
-**Status:** C3 standalone baseline with guarded CUDA graph capture and
+**Status:** C4 core with one release-shaped ordered capture backbone and
 byte-pinned PyTorch v2.11 and TransformerEngine v2.16 reference snapshots.
 See `PROVENANCE.md` for the upstream baselines and commit map.
 
@@ -17,6 +17,9 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
 - Capture-state flags: `set_capture_start`, `set_capture_end`, and `is_graph_capturing`.
 - Differential parity matrix against `torch.cuda.make_graphed_callables`.
 - Cyclic GC is disabled around capture to prevent stream invalidation (TE #2092).
+- Single ordered capture backbone with a synthetic one-chunk schedule; the
+  internal legacy no-order capture implementation is removed, and callable /
+  sample tuple counts are validated at the schedule boundary.
 
 ## Source layout
 
@@ -27,10 +30,11 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
 ## Roadmap
 
 - **`core`** — planned generic enhancements on the PyTorch `v2.11.0` baseline:
-  `sample_kwargs`, parameter-grad lifetime fix, capture-time/warmup hooks,
+  inference-mode graphing and zero-warmup boundaries, `sample_kwargs`,
+  parameter-grad lifetime fix, capture-time/warmup hooks,
   `retain_graph_in_backward`, recompute-compatible backward harvesting,
-  inference-mode graphing, interleaved pipeline capture (`_order`), static
-  buffer reuse, replay stream/event control, graph `reset()`.
+  interleaved pipeline capture (`_order`), static buffer reuse, replay
+  stream/event control, graph `reset()`.
 - **`te`** — planned TE-parity stack: `backward_dw` (import-free protocol), FP8/FP4
   recipe options, TE RNG tracker, TE module-state save/restore.
 

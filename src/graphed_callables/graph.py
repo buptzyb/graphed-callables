@@ -127,6 +127,12 @@ def _make_graphed_callables(
     else:
         _sample_args = typing.cast("tuple[tuple[Tensor, ...], ...]", sample_args)
 
+    if len(_sample_args) != len(callables):
+        raise ValueError(
+            "Expected sample_args to have the same length as callables, "
+            f"but got {len(_sample_args)} sample_args for {len(callables)} callables"
+        )
+
     flatten_sample_args = []
 
     for c, args in zip(callables, _sample_args):
@@ -171,6 +177,48 @@ def _make_graphed_callables(
 
     mempool = torch.cuda.graph_pool_handle() if pool is None else pool
 
+    # ------------------------------------------------------------------
+    # Canonical ordered backbone. Public calls do not expose an order yet, so
+    # synthesize one model chunk containing every callable, one microbatch,
+    # and the order [forward chunk 1, backward chunk 1]. The capture loop below
+    # is therefore the TransformerEngine v2.16 ordered path even for a native
+    # torch-style call: forward layers run 0..N-1 and backward layers N-1..0.
+    #
+    # There is deliberately no second, legacy no-order capture implementation.
+    # Later commits only generalize these variables for user-provided orders.
+    # ------------------------------------------------------------------
+    order_was_none = True
+    num_model_chunks = 1
+    num_microbatches = 1
+    _num_layers_per_chunk = [len(callables)]
+    _prefix_num_layers = [0, len(callables)]
+    _order = [1, -1]
+
+    # Build the warmup schedule: one (func_idx, func) per forward in order.
+    warmup_func_idx = []
+    warmup_func = []
+    fwd_idx = [0] * num_model_chunks
+    for c_id in _order:
+        if c_id <= 0:
+            continue
+        m_chunk = c_id - 1
+        for l_no in range(_num_layers_per_chunk[m_chunk]):
+            func_idx = (_prefix_num_layers[m_chunk] * num_microbatches) + (
+                fwd_idx[m_chunk] * _num_layers_per_chunk[m_chunk] + l_no
+            )
+            warmup_func_idx.append(func_idx)
+            warmup_func.append(callables[_prefix_num_layers[m_chunk] + l_no])
+        fwd_idx[m_chunk] += 1
+    if len(warmup_func) != len(_sample_args):
+        raise AssertionError(
+            f"Warmup runs {len(warmup_func)} don't match args {len(_sample_args)}."
+        )
+    if len(warmup_func_idx) != len(set(warmup_func_idx)):
+        raise AssertionError(
+            f"Warmup runs {len(warmup_func)} but only"
+            f" {len(set(warmup_func_idx))} are unique."
+        )
+
     # Note: if warmup/capture raises, the flag stays set — this matches
     # TransformerEngine's behavior (no try/finally there either); a failed
     # capture is not a recoverable state for the process.
@@ -181,10 +229,9 @@ def _make_graphed_callables(
     # from ending up in any captures.
     torch.cuda.synchronize()
     with torch.cuda.stream(torch.cuda.Stream()):
-        for func, args, static_input_surface in zip(
-            callables, _sample_args, per_callable_static_input_surfaces
-        ):
-            grad_inputs, outputs, outputs_grad = None, None, None
+        for func_idx, func in zip(warmup_func_idx, warmup_func):
+            args = _sample_args[func_idx]
+            static_input_surface = per_callable_static_input_surfaces[func_idx]
             for _ in range(num_warmup_iters):
                 outputs = torch.utils._pytree.tree_leaves(func(*args))
                 outputs_grad = tuple(o for o in outputs if o.requires_grad)
@@ -200,69 +247,97 @@ def _make_graphed_callables(
                         only_inputs=True,
                         allow_unused=allow_unused_input,
                     )
-            for v in [outputs, outputs_grad, grad_inputs]:
-                del v
+                    del grad_inputs
+                del outputs, outputs_grad
 
     torch.cuda.synchronize()
 
-    # All captures here share a mempool. To avoid replays corrupting each other's memory,
-    # the safest approach is to capture all passes in the same order they'll run:
-    # fwd 1, fwd 2, ... fwd N, then bwd N, bwd N-1, ... bwd 1.
+    # All captures here share a mempool. To avoid replays corrupting each other's
+    # memory, capture all passes in the same order they'll run, as given by the
+    # order: forward chunk 1, then backward chunk 1.
+    per_callable_static_outputs: list = [None] * len(_sample_args)
+    per_callable_output_unflatten_spec: list = [None] * len(_sample_args)
+    per_callable_static_grad_outputs: list = [None] * len(_sample_args)
+    per_callable_static_grad_inputs: list = [None] * len(_sample_args)
+    fwd_idx = [0] * num_model_chunks
+    bwd_idx = [0] * num_model_chunks
+    for c_id in _order:
+        if c_id > 0:
+            # Capture forward graphs for chunk c_id-1, microbatch fwd_idx.
+            m_chunk = c_id - 1
+            for l_no in range(_num_layers_per_chunk[m_chunk]):
+                func = callables[_prefix_num_layers[m_chunk] + l_no]
+                per_callable_fwd_idx = (
+                    _prefix_num_layers[m_chunk] * num_microbatches
+                ) + (fwd_idx[m_chunk] * _num_layers_per_chunk[m_chunk] + l_no)
+                args = _sample_args[per_callable_fwd_idx]
+                fwd_graph = fwd_graphs[per_callable_fwd_idx]
+                with _graph_context_wrapper(fwd_graph, pool=mempool):
+                    func_outputs = func(*args)
 
-    # Capture forward graphs
-    per_callable_static_outputs = []
-    per_callable_output_unflatten_spec = []
-    for func, args, fwd_graph in zip(callables, _sample_args, fwd_graphs):
-        with _graph_context_wrapper(fwd_graph, pool=mempool):
-            func_outputs = func(*args)
+                flatten_outputs, spec = torch.utils._pytree.tree_flatten(
+                    func_outputs
+                )
+                per_callable_static_outputs[per_callable_fwd_idx] = tuple(
+                    flatten_outputs
+                )
+                per_callable_output_unflatten_spec[per_callable_fwd_idx] = spec
+            fwd_idx[m_chunk] += 1
+        else:
+            # Capture backward graphs for chunk -c_id-1, microbatch bwd_idx,
+            # layers in reverse.
+            m_chunk = -c_id - 1
+            for l_no in reversed(range(_num_layers_per_chunk[m_chunk])):
+                per_callable_bwd_idx = (
+                    _prefix_num_layers[m_chunk] * num_microbatches
+                ) + (bwd_idx[m_chunk] * _num_layers_per_chunk[m_chunk] + l_no)
+                static_input_surface = per_callable_static_input_surfaces[
+                    per_callable_bwd_idx
+                ]
+                static_outputs = per_callable_static_outputs[per_callable_bwd_idx]
+                bwd_graph = bwd_graphs[per_callable_bwd_idx]
 
-        flatten_outputs, spec = torch.utils._pytree.tree_flatten(func_outputs)
-        per_callable_static_outputs.append(tuple(flatten_outputs))
-        per_callable_output_unflatten_spec.append(spec)
-
-    # Capture backward graphs in reverse order
-    per_callable_static_grad_outputs = []
-    per_callable_static_grad_inputs = []
-    for static_input_surface, static_outputs, bwd_graph in zip(
-        reversed(per_callable_static_input_surfaces),
-        reversed(per_callable_static_outputs),
-        reversed(bwd_graphs),
-    ):
-        # For now, assumes all static_outputs require grad
-        static_grad_outputs = tuple(
-            torch.empty_like(o) if o.requires_grad else None for o in static_outputs
-        )
-
-        outputs_grad = tuple(o for o in static_outputs if o.requires_grad)
-        grad_inputs = None
-        if len(outputs_grad) > 0:
-            with _graph_context_wrapper(bwd_graph, pool=mempool):
-                grad_inputs = torch.autograd.grad(
-                    outputs=outputs_grad,
-                    inputs=tuple(i for i in static_input_surface if i.requires_grad),
-                    grad_outputs=tuple(o for o in static_grad_outputs if o is not None),
-                    only_inputs=True,
-                    allow_unused=allow_unused_input,
+                # For now, assumes all static_outputs require grad
+                static_grad_outputs = tuple(
+                    torch.empty_like(o) if o.requires_grad else None
+                    for o in static_outputs
                 )
 
-        # Constructs a tuple suitable for returning from Graphed.backward:
-        # Pads out the actually-needed grads with Nones in gradient slots for inputs that don't require grad.
-        static_grad_inputs = []
-        grad_idx = 0
-        for arg in static_input_surface:
-            if arg.requires_grad and grad_inputs is not None:
-                static_grad_inputs.append(grad_inputs[grad_idx])
-                grad_idx += 1
-            else:
-                static_grad_inputs.append(None)  # type: ignore[arg-type]
-        static_grad_inputs = tuple(static_grad_inputs)  # type: ignore[assignment]
+                outputs_grad = tuple(o for o in static_outputs if o.requires_grad)
+                grad_inputs = None
+                if len(outputs_grad) > 0:
+                    with _graph_context_wrapper(bwd_graph, pool=mempool):
+                        grad_inputs = torch.autograd.grad(
+                            outputs=outputs_grad,
+                            inputs=tuple(
+                                i for i in static_input_surface if i.requires_grad
+                            ),
+                            grad_outputs=tuple(
+                                o for o in static_grad_outputs if o is not None
+                            ),
+                            only_inputs=True,
+                            allow_unused=allow_unused_input,
+                        )
 
-        per_callable_static_grad_outputs.append(static_grad_outputs)
-        per_callable_static_grad_inputs.append(static_grad_inputs)
+                # Constructs a tuple suitable for returning from Graphed.backward:
+                # Pads out the actually-needed grads with Nones in gradient slots
+                # for inputs that don't require grad.
+                static_grad_inputs = []
+                grad_idx = 0
+                for arg in static_input_surface:
+                    if arg.requires_grad and grad_inputs is not None:
+                        static_grad_inputs.append(grad_inputs[grad_idx])
+                        grad_idx += 1
+                    else:
+                        static_grad_inputs.append(None)  # type: ignore[arg-type]
 
-    # Reverses the most recent two lists
-    per_callable_static_grad_outputs.reverse()
-    per_callable_static_grad_inputs.reverse()
+                per_callable_static_grad_outputs[
+                    per_callable_bwd_idx
+                ] = static_grad_outputs
+                per_callable_static_grad_inputs[per_callable_bwd_idx] = tuple(
+                    static_grad_inputs
+                )
+            bwd_idx[m_chunk] += 1
     # Now for every per_callable list, per_callable_*[i] holds the stuff for the ith callable.
 
     set_capture_end()
@@ -359,10 +434,14 @@ def _make_graphed_callables(
 
                 return new_fwd
 
-            func.forward = make_graphed_forward(
+            forward = make_graphed_forward(
                 func, func.training, graphed, func.forward
             )
-            ret.append(func)
+            if order_was_none:
+                func.forward = forward
+                ret.append(func)
+            else:
+                ret.append(forward)
         else:
             ret.append(graphed)
 
@@ -401,7 +480,8 @@ def make_graphed_callables(
             they'll run in the live workload.
         sample_args (tuple of Tensors, or tuple of tuples of Tensors): Samples args for each callable.
             If a single callable was passed, ``sample_args`` must be a single tuple of argument Tensors.
-            If a tuple of callables was passed, ``sample_args`` must be tuple of tuples of argument Tensors.
+            If a tuple of callables was passed, ``sample_args`` must be a tuple of equally many
+            tuples of argument Tensors.
         num_warmup_iters (int): The number of warmup iterations. Currently, ``DataDistributedParallel`` needs
             11 iterations for warm up. Default: ``3``.
         allow_unused_input (bool): If False, specifying inputs that were not used when computing outputs

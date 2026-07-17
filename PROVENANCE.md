@@ -51,6 +51,7 @@ self-contained support domains are extracted.
 | C1 | upstream reference snapshots + licenses | PyTorch `v2.11.0` (BSD-3-Clause) and TE `v2.16` (Apache-2.0) |
 | C2 | standalone `make_graphed_callables` + capture flags | PyTorch `v2.11.0` graphs.py + TE #575 flags (Apache-2.0) |
 | C3 | GC guard around capture (revived) | TE #2092 (Apache-2.0) |
+| C4 | single ordered backbone; synthetic schedule and size validation | TE `v2.16` ordered capture path (Apache-2.0) |
 
 ## Recorded decisions
 

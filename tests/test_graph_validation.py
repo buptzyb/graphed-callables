@@ -68,6 +68,13 @@ def test_trainable_buffer_rejected():
         make_graphed_callables(M(), (x,))
 
 
+def test_sample_args_count_must_match_callables():
+    modules = (torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+    args = ((torch.randn(2, 4, requires_grad=True),),)
+    with pytest.raises(ValueError, match="1 sample_args for 2 callables"):
+        make_graphed_callables(modules, args)
+
+
 def test_non_tensor_sample_args_rejected():
     lin = torch.nn.Linear(4, 4)
     with pytest.raises(AssertionError, match="only Tensors"):
