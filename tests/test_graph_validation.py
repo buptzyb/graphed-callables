@@ -47,6 +47,10 @@ def test_base_signature_matches_torch_native():
     additive_parameter = list(ours.parameters.values())[len(native_params)]
     assert additive_parameter.name == "sample_kwargs"
     assert additive_parameter.default is None
+    clone_parameter = list(ours.parameters.values())[len(native_params) + 1]
+    assert clone_parameter.name == "clone_param_grads_on_return"
+    assert clone_parameter.default is True
+    assert f"_{clone_parameter.name}" not in ours.parameters
 
 
 def test_preregistered_module_hooks_rejected():

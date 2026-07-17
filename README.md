@@ -7,7 +7,7 @@ This is a standalone repository maintained as two stacked branches:
 - **`core`** is the pure-PyTorch base and never imports TransformerEngine.
 - **`te`** builds on `core` with optional TE-parity integrations.
 
-**Status:** C6 core with keyword-input pytrees and replay structure guards plus
+**Status:** C7 core with lifetime-safe returned parameter gradients plus
 byte-pinned PyTorch v2.11 and TransformerEngine v2.16 reference snapshots.
 See `PROVENANCE.md` for the upstream baselines and commit map.
 
@@ -24,6 +24,8 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
   `num_warmup_iters=0` is supported after caller-managed lazy initialization.
 - `sample_kwargs` adds keyword-input pytrees; replay validates positional and
   sampled-keyword structure while ignoring top-level keyword ordering.
+- Returned parameter gradients are cloned by default so later replays cannot
+  overwrite retained `.grad` or hook tensors (TE PR #2937).
 
 ## Source layout
 
@@ -34,8 +36,8 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
 ## Roadmap
 
 - **`core`** — planned generic enhancements on the PyTorch `v2.11.0` baseline:
-  parameter-grad lifetime fix, capture-time/warmup hooks,
-  `retain_graph_in_backward`, recompute-compatible backward harvesting,
+  capture-time/warmup hooks, `retain_graph_in_backward`,
+  recompute-compatible backward harvesting,
   interleaved pipeline capture (`_order`), static buffer reuse, replay stream/event
   control, graph `reset()`.
 - **`te`** — planned TE-parity stack: `backward_dw` (import-free protocol), FP8/FP4

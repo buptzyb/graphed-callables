@@ -92,6 +92,7 @@ def make_graphed_callables(
     allow_unused_input: bool = False,
     pool: _POOL_HANDLE | None = None,
     sample_kwargs: dict[str, object] | None = None,
+    clone_param_grads_on_return: bool = True,
 ) -> _ModuleOrCallable: ...
 
 
@@ -103,6 +104,7 @@ def make_graphed_callables(
     allow_unused_input: bool = False,
     pool: _POOL_HANDLE | None = None,
     sample_kwargs: tuple[dict[str, object], ...] | None = None,
+    clone_param_grads_on_return: bool = True,
 ) -> tuple[_ModuleOrCallable, ...]: ...
 
 
@@ -113,6 +115,7 @@ def _make_graphed_callables(
     allow_unused_input: bool = False,
     pool: _POOL_HANDLE | None = None,
     sample_kwargs: dict[str, object] | tuple[dict[str, object], ...] | None = None,
+    clone_param_grads_on_return: bool = True,
 ) -> _ModuleOrCallable | tuple[_ModuleOrCallable, ...]:
     """Helper method for `make_graphed_callables`."""
     if torch.is_autocast_enabled() and torch.is_autocast_cache_enabled():
@@ -402,6 +405,29 @@ def _make_graphed_callables(
 
     set_capture_end()
 
+    def _returned_param_grad_clone_slots(
+        static_grad_inputs: tuple[Tensor | None, ...],
+        module_params: tuple[torch.nn.Parameter, ...],
+    ) -> tuple[bool, ...]:
+        """Identify returned parameter gradients that require lifetime-safe clones.
+
+        TE PR #2937: AccumulateGrad may install a returned parameter gradient
+        directly as ``param.grad``. Returning the static CUDA-graph buffer would
+        let a later replay silently overwrite a gradient the caller retained.
+        """
+        if not clone_param_grads_on_return:
+            return (False,) * len(static_grad_inputs)
+        module_param_start = len(static_grad_inputs) - len(module_params)
+        return tuple(
+            index >= module_param_start
+            and not getattr(
+                module_params[index - module_param_start],
+                "skip_backward_post_hook",
+                False,
+            )
+            for index in range(len(static_grad_inputs))
+        )
+
     def make_graphed_autograd_function(
         fwd_graph: torch.cuda.CUDAGraph,
         bwd_graph: torch.cuda.CUDAGraph,
@@ -414,7 +440,8 @@ def _make_graphed_callables(
         static_input_surface: tuple[Tensor, ...],
         static_outputs: tuple[Tensor, ...],
         static_grad_outputs: tuple[Tensor | None, ...],
-        static_grad_inputs: tuple[Tensor, ...],
+        static_grad_inputs: tuple[Tensor | None, ...],
+        returned_param_grad_clone_slots: tuple[bool, ...],
     ) -> Callable[..., object]:
         class Graphed(torch.autograd.Function):
             @staticmethod
@@ -456,9 +483,15 @@ def _make_graphed_callables(
                     raise AssertionError(
                         f"static_grad_inputs must be tuple, got {type(static_grad_inputs)}"
                     )
-                return tuple(
-                    b.detach() if b is not None else b for b in static_grad_inputs
-                )
+                grad_inputs = []
+                for index, grad_input in enumerate(static_grad_inputs):
+                    if grad_input is None:
+                        grad_inputs.append(None)
+                    elif returned_param_grad_clone_slots[index]:
+                        grad_inputs.append(grad_input.detach().clone())
+                    else:
+                        grad_inputs.append(grad_input.detach())
+                return tuple(grad_inputs)
 
         def functionalized(*user_args: object, **user_kwargs: object) -> object:
             # Runs the autograd function with inputs == all inputs to the graph that might require grad
@@ -525,6 +558,9 @@ def _make_graphed_callables(
             per_callable_static_outputs[i],
             per_callable_static_grad_outputs[i],
             per_callable_static_grad_inputs[i],
+            _returned_param_grad_clone_slots(
+                per_callable_static_grad_inputs[i], per_callable_module_params[i]
+            ),
         )
 
         if isinstance(func, torch.nn.Module):
@@ -569,6 +605,7 @@ def make_graphed_callables(
     allow_unused_input: bool = False,
     pool: _POOL_HANDLE | None = None,
     sample_kwargs: dict[str, object] | tuple[dict[str, object], ...] | None = None,
+    clone_param_grads_on_return: bool = True,
 ) -> _ModuleOrCallable | tuple[_ModuleOrCallable, ...]:
     r"""Accept callables (functions or :class:`nn.Module<torch.nn.Module>`\ s) and returns graphed versions.
 
@@ -608,6 +645,12 @@ def make_graphed_callables(
             each callable. Their Tensor leaves join the static input surface in capture-time
             key order. Replay must provide the same keys and the same positional and keyword
             pytree structures; top-level keyword order is irrelevant and extra keys are ignored.
+        clone_param_grads_on_return (bool): Clone parameter gradients before returning them
+            from graphed backward. This prevents ``param.grad`` and retained hook tensors from
+            aliasing static CUDA-graph buffers that a later replay can overwrite. Parameters
+            with a true ``skip_backward_post_hook`` attribute opt out. Setting this to ``False``
+            restores native aliasing and requires callers to consume gradients before replay.
+            Default: ``True``.
 
     .. note::
         The ``requires_grad`` state of each Tensor leaf in ``sample_args`` and
@@ -654,4 +697,5 @@ def make_graphed_callables(
         allow_unused_input=allow_unused_input,
         pool=pool,
         sample_kwargs=sample_kwargs,
+        clone_param_grads_on_return=clone_param_grads_on_return,
     )
