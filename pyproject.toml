@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "graphed-callables"
+version = "0.2.0.dev0"
+description = "An extended, TE-compatible superset of torch.cuda.make_graphed_callables"
+readme = "README.md"
+license = "BSD-3-Clause"
+license-files = ["LICENSE", "PROVENANCE.md"]
+requires-python = ">=3.10"
+dependencies = ["torch>=2.13,<2.14"]
+
+[project.optional-dependencies]
+test = ["pytest", "tomli>=1.1; python_version < '3.11'"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
