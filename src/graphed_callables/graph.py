@@ -113,6 +113,7 @@ def _make_graphed_callables(
     _order: list[int] | None = None,
     _num_layers_per_chunk: int | list[int] | None = None,
     retain_graph_in_backward: bool = False,
+    clone_param_grads_on_return: bool = True,
     _rng_guard: _GeneratorStateGuard,
     pre_warmup_hook: Callable[[], None] | None = None,
     post_warmup_hook: Callable[[], None] | None = None,
@@ -451,6 +452,29 @@ def _make_graphed_callables(
     fwd_graphs = [torch.cuda.CUDAGraph() for _ in _sample_args]
     bwd_graphs = [torch.cuda.CUDAGraph() for _ in _sample_args]
 
+    def _returned_param_grad_clone_slots(
+        static_grad_inputs: tuple[Tensor | None, ...],
+        module_params: tuple[torch.nn.Parameter, ...],
+    ) -> tuple[bool, ...]:
+        """Identify returned parameter gradients needing lifetime-safe clones.
+
+        TE PR #2937: AccumulateGrad may install a returned parameter gradient
+        directly as ``param.grad``. Returning the static CUDA-graph buffer would
+        let a later replay silently overwrite a gradient retained by the caller.
+        """
+        if not clone_param_grads_on_return:
+            return (False,) * len(static_grad_inputs)
+        module_param_start = len(static_grad_inputs) - len(module_params)
+        return tuple(
+            index >= module_param_start
+            and not getattr(
+                module_params[index - module_param_start],
+                "skip_backward_post_hook",
+                False,
+            )
+            for index in range(len(static_grad_inputs))
+        )
+
     def _run_warmup_forward(
         func_idx: int,
         func: _ModuleOrCallable,
@@ -751,6 +775,7 @@ def _make_graphed_callables(
         static_outputs: tuple[Tensor | None, ...],
         static_grad_outputs: tuple[Tensor | None, ...],
         static_grad_inputs: tuple[Tensor | None, ...],
+        returned_param_grad_clone_slots: tuple[bool, ...],
     ) -> Callable[..., object]:
         class Graphed(torch.autograd.Function):
             @staticmethod
@@ -800,11 +825,15 @@ def _make_graphed_callables(
                     raise AssertionError(
                         f"static_grad_inputs must be tuple, got {type(static_grad_inputs)}"
                     )
-                return tuple(
-                    # pyrefly: ignore [bad-argument-type]
-                    b.detach() if b is not None else b
-                    for b in static_grad_inputs
-                )
+                grad_inputs = []
+                for index, grad_input in enumerate(static_grad_inputs):
+                    if grad_input is None:
+                        grad_inputs.append(None)
+                    elif returned_param_grad_clone_slots[index]:
+                        grad_inputs.append(grad_input.detach().clone())
+                    else:
+                        grad_inputs.append(grad_input.detach())
+                return tuple(grad_inputs)
 
         def functionalized(*user_args: object, **user_kwargs: object) -> object:
             # Runs the autograd function with inputs == all inputs to the graph
@@ -868,6 +897,9 @@ def _make_graphed_callables(
             per_callable_static_outputs[i],
             per_callable_static_grad_outputs[i],
             per_callable_static_grad_inputs[i],
+            _returned_param_grad_clone_slots(
+                per_callable_static_grad_inputs[i], per_callable_module_params[i]
+            ),
         )
 
         if isinstance(func, torch.nn.Module):
@@ -917,6 +949,7 @@ def make_graphed_callables(
     _order: list[int] | None = None,
     _num_layers_per_chunk: int | list[int] | None = None,
     retain_graph_in_backward: bool = False,
+    clone_param_grads_on_return: bool = True,
     extra_generators: Sequence[torch.Generator] | None = None,
     pre_warmup_hook: Callable[[], None] | None = None,
     post_warmup_hook: Callable[[], None] | None = None,
@@ -936,6 +969,7 @@ def make_graphed_callables(
     _order: list[int] | None = None,
     _num_layers_per_chunk: int | list[int] | None = None,
     retain_graph_in_backward: bool = False,
+    clone_param_grads_on_return: bool = True,
     extra_generators: Sequence[torch.Generator] | None = None,
     pre_warmup_hook: Callable[[], None] | None = None,
     post_warmup_hook: Callable[[], None] | None = None,
@@ -954,6 +988,7 @@ def make_graphed_callables(
     _order: list[int] | None = None,
     _num_layers_per_chunk: int | list[int] | None = None,
     retain_graph_in_backward: bool = False,
+    clone_param_grads_on_return: bool = True,
     extra_generators: Sequence[torch.Generator] | None = None,
     pre_warmup_hook: Callable[[], None] | None = None,
     post_warmup_hook: Callable[[], None] | None = None,
@@ -1013,6 +1048,13 @@ def make_graphed_callables(
             graph after backward capture for later capture-time consumers.
             This does not enable higher-order differentiation through replayed
             graphed callables. Default: ``False``.
+        clone_param_grads_on_return (bool): Clone parameter gradients before
+            returning them from graphed backward. This prevents ``param.grad``
+            and retained hook tensors from aliasing static CUDA-graph buffers
+            that a later replay can overwrite. Parameters with a true
+            ``skip_backward_post_hook`` attribute opt out. Setting this to
+            ``False`` restores static-buffer aliasing and requires callers to
+            consume gradients before replay. Default: ``True``.
         extra_generators (sequence of torch.Generator, optional): Additional
             CUDA generators used by captured random operations. Each generator
             is registered with every forward and backward graph. Duplicate
@@ -1093,6 +1135,7 @@ def make_graphed_callables(
             _order=_order,
             _num_layers_per_chunk=_num_layers_per_chunk,
             retain_graph_in_backward=retain_graph_in_backward,
+            clone_param_grads_on_return=clone_param_grads_on_return,
             _rng_guard=rng_guard,
             pre_warmup_hook=pre_warmup_hook,
             post_warmup_hook=post_warmup_hook,

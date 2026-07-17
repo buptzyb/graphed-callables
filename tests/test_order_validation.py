@@ -25,6 +25,7 @@ def test_order_parameters_are_keyword_only_and_forwarded(monkeypatch):
         "_order",
         "_num_layers_per_chunk",
         "retain_graph_in_backward",
+        "clone_param_grads_on_return",
         "extra_generators",
         "pre_warmup_hook",
         "post_warmup_hook",

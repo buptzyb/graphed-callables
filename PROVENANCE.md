@@ -42,6 +42,7 @@ Both snapshots are reference-only and never imported by runtime code.
 | C10 | `retain_graph_in_backward` capture policy | TransformerEngine issue #1345, fixed commit `a132ac499d3b388b6fe658dfda03829a06edc3c3`; retained in TE `869f99c` (Apache-2.0) |
 | C11 | backward-based gradient harvesting, recompute support, `None` output leaves, and stable unused-parameter filtering | TE #2518 fixed commit `324be3324278723bd8f66196ed1ccac29b94bd7f` and TE #2657 fixed commit `8ebb47e5997d4fbfe3c9fddfa5b40e6a268368d8`; retained in TE `869f99c` (Apache-2.0), with project-owned exception-safe restoration and gradient-set diagnostics |
 | C12 | Public multi-chunk and multi-microbatch ordered schedules with chunk-major invocation layout | TransformerEngine ordered graph work from #575 fixed commit `73f8d90b2f8377c05510410fd87b096b74611749`, #1233 fixed commit `ae393e81cd2b0da291888974f3c33d3793371c0f`, and #1234 fixed commit `64891899aad14f3451cf2b09b685a927395a113b`; retained in TE `869f99c`, with the project-owned synthetic path replacing TE's legacy no-order branch and real schedules preserving C5's PR #3427 last-consumer lifetime |
+| C13 | Lifetime-safe returned parameter gradients and explicit aliasing opt-out | TransformerEngine PR #2937 fixed commit `cd25689560dd3564cca44d89149ffc009c23153b`; retained in TE `869f99c` `graph.py` lines 459–474, 868–875, and 1107–1116 (Apache-2.0), exposing only `clone_param_grads_on_return=True` |
 
 ## Inherited baseline limitations
 
@@ -54,3 +55,5 @@ Both snapshots are reference-only and never imported by runtime code.
   static input surface.
 - Explicit schedules must be replayed in the same invocation order used for
   capture; returned wrappers are indexed by chunk, microbatch, then layer.
+- With `clone_param_grads_on_return=False`, returned parameter gradients alias
+  static graph buffers and must be consumed before another replay.

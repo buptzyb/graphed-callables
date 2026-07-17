@@ -10,7 +10,7 @@ This repository maintains baseline-specific stacked branches:
 - `torch2.13/core+te2.19` adds optional TransformerEngine integration on top of
   the exact `core` tip.
 
-## Implemented through C12
+## Implemented through C13
 
 - Complete reference-only snapshots of PyTorch v2.13.0 and the
   TransformerEngine 2.19 graph oracle at PR #3427 head `a3f1d527`, based on
@@ -62,6 +62,9 @@ This repository maintains baseline-specific stacked branches:
   microbatch, then layer layout; warmup and capture advance identical per-chunk
   indices. Explicit schedules leave the original module `forward` methods
   unchanged.
+- Returned parameter gradients are cloned by default so later replays cannot
+  overwrite retained `.grad` or hook tensors. The public opt-out deliberately
+  exposes static-buffer aliasing (TE PR #2937).
 - Differential CUDA output/gradient/error tests against the native helper. C2
   retains the inherited cyclic-GC capture hazard as explicit baseline evidence.
 
