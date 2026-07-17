@@ -344,6 +344,15 @@ def _make_graphed_callables(
         isinstance(key, str) for kwargs in _sample_kwargs for key in kwargs
     ):
         raise TypeError("sample_kwargs keys must all be strings.")
+    replay_control_keys = {"cuda_graph_stream", "cuda_graph_event"}
+    for invocation_idx, kwargs in enumerate(_sample_kwargs):
+        conflicts = sorted(replay_control_keys.intersection(kwargs))
+        if conflicts:
+            raise ValueError(
+                "sample_kwargs contains reserved replay-control keys for "
+                f"invocation {invocation_idx}: {conflicts}. Pass them only "
+                "when replaying the returned graphed callable."
+            )
 
     # Static input reuse follows the TE #1234 schedule-lifetime queue. A
     # backward makes one microbatch worth of a chunk's samples available; a
@@ -971,13 +980,28 @@ def _make_graphed_callables(
         class Graphed(torch.autograd.Function):
             @staticmethod
             def forward(
-                ctx: object, *inputs: Tensor
+                ctx: object,
+                cuda_graph_stream: torch.cuda.Stream,
+                cuda_graph_event: torch.cuda.Event | None,
+                *inputs: Tensor,
             ) -> tuple[Tensor | None, ...]:
+                ctx.cuda_graph_stream = cuda_graph_stream
+                ctx.cuda_graph_event = cuda_graph_event
                 # At this stage, only user-input leaves may be new tensors.
                 for i in range(len_user_args):
                     if static_input_surface[i].data_ptr() != inputs[i].data_ptr():
                         static_input_surface[i].copy_(inputs[i])
-                fwd_graph.replay()
+                caller_stream = torch.cuda.current_stream()
+                if cuda_graph_stream != caller_stream:
+                    cuda_graph_stream.wait_stream(caller_stream)
+                    with torch.cuda.stream(cuda_graph_stream):
+                        fwd_graph.replay()
+                    if cuda_graph_event is not None:
+                        caller_stream.wait_event(cuda_graph_event)
+                    else:
+                        caller_stream.wait_stream(cuda_graph_stream)
+                else:
+                    fwd_graph.replay()
                 if not isinstance(static_outputs, tuple):
                     raise AssertionError(
                         f"static_outputs must be tuple, got {type(static_outputs)}"
@@ -1007,7 +1031,17 @@ def _make_graphed_callables(
                         # incoming grad is already in the right place
                         if g.data_ptr() != grad.data_ptr():
                             g.copy_(grad)
-                bwd_graph.replay()
+                caller_stream = torch.cuda.current_stream()
+                if ctx.cuda_graph_stream != caller_stream:
+                    ctx.cuda_graph_stream.wait_stream(caller_stream)
+                    with torch.cuda.stream(ctx.cuda_graph_stream):
+                        bwd_graph.replay()
+                    if ctx.cuda_graph_event is not None:
+                        caller_stream.wait_event(ctx.cuda_graph_event)
+                    else:
+                        caller_stream.wait_stream(ctx.cuda_graph_stream)
+                else:
+                    bwd_graph.replay()
 
                 # Input args that didn't require grad expect a None gradient.
                 if not isinstance(static_grad_inputs, tuple):
@@ -1022,12 +1056,16 @@ def _make_graphed_callables(
                         grad_inputs.append(grad_input.detach().clone())
                     else:
                         grad_inputs.append(grad_input.detach())
-                return tuple(grad_inputs)
+                return (None, None) + tuple(grad_inputs)
 
         def functionalized(*user_args: object, **user_kwargs: object) -> object:
             # Runs the autograd function with inputs == all inputs to the graph that might require grad
             # (positional leaves + sampled-keyword leaves + module parameters)
             # Assumes module params didn't change since capture.
+            cuda_graph_stream = user_kwargs.pop(
+                "cuda_graph_stream", torch.cuda.current_stream()
+            )
+            cuda_graph_event = user_kwargs.pop("cuda_graph_event", None)
             if not kwargs_keys and user_kwargs:
                 raise TypeError(
                     "got unexpected keyword arguments"
@@ -1068,7 +1106,11 @@ def _make_graphed_callables(
                     f"Replay got {len(flatten_user_args)} input tensors but the"
                     f" graph was captured with {len_user_args}."
                 )
-            out = Graphed.apply(*(tuple(flatten_user_args) + module_params))
+            out = Graphed.apply(
+                cuda_graph_stream,
+                cuda_graph_event,
+                *(tuple(flatten_user_args) + module_params),
+            )
             return torch.utils._pytree.tree_unflatten(out, output_unflatten_spec)
 
         return functionalized
@@ -1233,6 +1275,16 @@ def make_graphed_callables(
             and grad inputs once their capture-time lifetimes end. This requires an
             explicit ``_order`` and training mode, and replay must follow the captured
             schedule so aliased buffers are consumed before reuse. Default: ``False``.
+
+    Replay-time keyword arguments:
+        cuda_graph_stream (torch.cuda.Stream, optional): Replay both forward and
+            backward graphs on this stream. The replay stream first waits for the
+            caller stream. If omitted, replay uses the current caller stream.
+        cuda_graph_event (torch.cuda.Event, optional): A user-managed external event
+            (created with ``torch.cuda.Event(external=True)``) recorded by work inside
+            the captured graph. With a non-current replay stream, the caller stream
+            waits this event after replay is enqueued instead of waiting for the entire
+            replay stream. If omitted, the caller waits the full stream.
 
     .. note::
         The ``requires_grad`` state of each Tensor leaf in ``sample_args`` and

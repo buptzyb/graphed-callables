@@ -7,7 +7,7 @@ This is a standalone repository maintained as two stacked branches:
 - **`core`** is the pure-PyTorch base and never imports TransformerEngine.
 - **`te`** builds on `core` with optional TE-parity integrations.
 
-**Status:** C12 core with validated static-buffer lifetime reuse plus
+**Status:** C13 core with explicit replay stream/event synchronization plus
 byte-pinned PyTorch v2.11 and TransformerEngine v2.16 reference snapshots.
 See `PROVENANCE.md` for the upstream baselines and commit map.
 
@@ -46,6 +46,10 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
   warmup schedule removes unused parameters from the custom autograd input
   surface; later schedules must observe the same parameter set, so unused
   hooks are not spuriously called with `None`.
+- Returned graphed callables accept reserved replay-time
+  `cuda_graph_stream`/`cuda_graph_event` kwargs. A side stream first waits for
+  the caller; afterwards the caller waits either a user-managed external graph
+  event or, by default, the complete replay stream for both forward and backward.
 
 ## Source layout
 
@@ -58,7 +62,7 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
 ## Roadmap
 
 - **`core`** — planned generic enhancements on the PyTorch `v2.11.0` baseline:
-  replay stream/event control and graph `reset()`.
+  graph `reset()`.
 - **`te`** — planned TE-parity stack: `backward_dw` (import-free protocol), FP8/FP4
   recipe options, TE RNG tracker, TE module-state save/restore.
 

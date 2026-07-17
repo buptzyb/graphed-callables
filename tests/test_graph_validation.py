@@ -312,6 +312,18 @@ def test_weak_ref_helper_validation_without_cuda():
         make_weak_ref(object())
 
 
+@pytest.mark.parametrize("reserved_key", ("cuda_graph_stream", "cuda_graph_event"))
+def test_sample_kwargs_reject_replay_control_names(reserved_key):
+    module = torch.nn.Linear(4, 4)
+    sample = torch.randn(2, 4, requires_grad=True)
+    with pytest.raises(ValueError, match="reserved replay-control keys"):
+        make_graphed_callables(
+            module,
+            (sample,),
+            sample_kwargs={reserved_key: sample},
+        )
+
+
 def test_public_api_surface():
     assert set(graphed_callables.__all__) >= {
         "make_graphed_callables",
