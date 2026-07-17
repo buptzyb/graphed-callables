@@ -10,7 +10,7 @@ This repository maintains baseline-specific stacked branches:
 - `torch2.13/core+te2.19` adds optional TransformerEngine integration on top of
   the exact `core` tip.
 
-## Implemented through C9
+## Implemented through C10
 
 - Complete reference-only snapshots of PyTorch v2.13.0 and the
   TransformerEngine 2.19 graph oracle at PR #3427 head `a3f1d527`, based on
@@ -50,6 +50,9 @@ This repository maintains baseline-specific stacked branches:
 - `sample_kwargs` adds Tensor-only keyword-input pytrees. Replay validates the
   positional and sampled-keyword structures, preserves capture-time top-level
   key order, and accepts reordered keyword syntax.
+- `retain_graph_in_backward=True` preserves the capture-time autograd graph for
+  later capture-time consumers without changing first-order replay semantics or
+  enabling higher-order replay differentiation.
 - Differential CUDA output/gradient/error tests against the native helper. C2
   retains the inherited cyclic-GC capture hazard as explicit baseline evidence.
 

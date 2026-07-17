@@ -18,6 +18,7 @@ def test_sample_kwargs_is_first_keyword_only_extension():
         "allow_unused_input",
         "pool",
         "sample_kwargs",
+        "retain_graph_in_backward",
         "extra_generators",
         "pre_warmup_hook",
         "post_warmup_hook",

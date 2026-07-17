@@ -39,6 +39,7 @@ Both snapshots are reference-only and never imported by runtime code.
 | C7 | Global warmup hooks, four capture-time hook kinds, strict simplified validation, and `_hooks.py` helper boundary | TransformerEngine PR #2831 fixed commit `9ad510399a71b2273a35f1caba9393ff771fcc82`; final `graph.py` retains TE's `_run_warmup_forward` and `_run_warmup_backward` names, signatures, and call sites while hook normalization maps to `_hooks.py` |
 | C8 | Uniform training-state validation, forward-only inference capture, immediate inference-warmup output release, and zero-warmup boundary | TransformerEngine `869f99c` training/inference boundaries (history: TE #1355 and #1095) plus PR #3427 commit `698cd802939f3b459c30b1ffa43d5ab21ad3e166`, preserving PyTorch plain-callable support and adding an explicit inference-backward diagnostic |
 | C9 | `sample_kwargs`, positional/keyword pytree flattening, and replay structure validation | TransformerEngine `869f99c` `graph.py` keyword-input path (history: TE #945), with project-owned strict Tensor-leaf and structure diagnostics |
+| C10 | `retain_graph_in_backward` capture policy | TransformerEngine issue #1345, fixed commit `a132ac499d3b388b6fe658dfda03829a06edc3c3`; retained in TE `869f99c` (Apache-2.0) |
 
 ## Inherited baseline limitations
 

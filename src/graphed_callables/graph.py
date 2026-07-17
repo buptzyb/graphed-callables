@@ -92,6 +92,7 @@ def _make_graphed_callables(
     allow_unused_input: bool = False,
     pool: _POOL_HANDLE | None = None,
     sample_kwargs: dict[str, object] | tuple[dict[str, object], ...] | None = None,
+    retain_graph_in_backward: bool = False,
     _rng_guard: _GeneratorStateGuard,
     pre_warmup_hook: Callable[[], None] | None = None,
     post_warmup_hook: Callable[[], None] | None = None,
@@ -455,6 +456,7 @@ def _make_graphed_callables(
                                 ),
                                 only_inputs=True,
                                 allow_unused=allow_unused_input,
+                                retain_graph=retain_graph_in_backward,
                             )
                     _run_capture_time_hooks(callable_idx, "backward_hooks")
 
@@ -645,6 +647,7 @@ def make_graphed_callables(
     pool: _POOL_HANDLE | None = None,
     *,
     sample_kwargs: dict[str, object] | None = None,
+    retain_graph_in_backward: bool = False,
     extra_generators: Sequence[torch.Generator] | None = None,
     pre_warmup_hook: Callable[[], None] | None = None,
     post_warmup_hook: Callable[[], None] | None = None,
@@ -661,6 +664,7 @@ def make_graphed_callables(
     pool: _POOL_HANDLE | None = None,
     *,
     sample_kwargs: tuple[dict[str, object], ...] | None = None,
+    retain_graph_in_backward: bool = False,
     extra_generators: Sequence[torch.Generator] | None = None,
     pre_warmup_hook: Callable[[], None] | None = None,
     post_warmup_hook: Callable[[], None] | None = None,
@@ -676,6 +680,7 @@ def make_graphed_callables(
     pool: _POOL_HANDLE | None = None,
     *,
     sample_kwargs: dict[str, object] | tuple[dict[str, object], ...] | None = None,
+    retain_graph_in_backward: bool = False,
     extra_generators: Sequence[torch.Generator] | None = None,
     pre_warmup_hook: Callable[[], None] | None = None,
     post_warmup_hook: Callable[[], None] | None = None,
@@ -722,6 +727,10 @@ def make_graphed_callables(
             the same positional and sampled-keyword pytree structures; top-level
             keyword order is irrelevant. Additional replay keywords are ignored
             only when at least one keyword was sampled. Default: ``None``.
+        retain_graph_in_backward (bool): Preserve the capture-time autograd
+            graph after backward capture for later capture-time consumers.
+            This does not enable higher-order differentiation through replayed
+            graphed callables. Default: ``False``.
         extra_generators (sequence of torch.Generator, optional): Additional
             CUDA generators used by captured random operations. Each generator
             is registered with every forward and backward graph. Duplicate
@@ -796,6 +805,7 @@ def make_graphed_callables(
             allow_unused_input=allow_unused_input,
             pool=pool,
             sample_kwargs=sample_kwargs,
+            retain_graph_in_backward=retain_graph_in_backward,
             _rng_guard=rng_guard,
             pre_warmup_hook=pre_warmup_hook,
             post_warmup_hook=post_warmup_hook,
