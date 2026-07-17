@@ -68,6 +68,17 @@ def test_trainable_buffer_rejected():
         make_graphed_callables(M(), (x,))
 
 
+def test_mixed_training_inference_rejected():
+    training = torch.nn.Linear(4, 4)
+    inference = torch.nn.Linear(4, 4).eval()
+    args = (
+        (torch.randn(2, 4, requires_grad=True),),
+        (torch.randn(2, 4, requires_grad=True),),
+    )
+    with pytest.raises(RuntimeError, match="all in training or all in inference"):
+        make_graphed_callables((training, inference), args)
+
+
 def test_sample_args_count_must_match_callables():
     modules = (torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
     args = ((torch.randn(2, 4, requires_grad=True),),)

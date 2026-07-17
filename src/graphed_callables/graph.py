@@ -127,6 +127,17 @@ def _make_graphed_callables(
     else:
         _sample_args = typing.cast("tuple[tuple[Tensor, ...], ...]", sample_args)
 
+    # Inference-mode graphing (TE #1355): all callables must agree on training
+    # versus inference. Plain callables have no `.training` attribute and count
+    # as training, preserving the torch-native functional-callable contract.
+    per_callable_training = [getattr(c, "training", True) for c in callables]
+    is_training = all(per_callable_training)
+    if not is_training and any(per_callable_training):
+        raise RuntimeError(
+            "make_graphed_callables only supports callables that are all in"
+            " training or all in inference mode."
+        )
+
     if len(_sample_args) != len(callables):
         raise ValueError(
             "Expected sample_args to have the same length as callables, "
@@ -235,7 +246,7 @@ def _make_graphed_callables(
             for _ in range(num_warmup_iters):
                 outputs = torch.utils._pytree.tree_leaves(func(*args))
                 outputs_grad = tuple(o for o in outputs if o.requires_grad)
-                if len(outputs_grad) > 0:
+                if is_training and len(outputs_grad) > 0:
                     grad_inputs = torch.autograd.grad(
                         outputs=outputs_grad,
                         inputs=tuple(
@@ -305,7 +316,7 @@ def _make_graphed_callables(
 
                 outputs_grad = tuple(o for o in static_outputs if o.requires_grad)
                 grad_inputs = None
-                if len(outputs_grad) > 0:
+                if is_training and len(outputs_grad) > 0:
                     with _graph_context_wrapper(bwd_graph, pool=mempool):
                         grad_inputs = torch.autograd.grad(
                             outputs=outputs_grad,
@@ -370,6 +381,12 @@ def _make_graphed_callables(
             @staticmethod
             @torch.autograd.function.once_differentiable
             def backward(ctx: object, *grads: Tensor) -> tuple[Tensor, ...]:
+                if not is_training:
+                    raise RuntimeError(
+                        "This callable was graphed in inference mode"
+                        " (all callables were in eval mode); its graphed"
+                        " backward is not supported."
+                    )
                 if len(grads) != len(static_grad_outputs):
                     raise AssertionError(
                         f"len(grads)={len(grads)} != len(static_grad_outputs)={len(static_grad_outputs)}"
@@ -462,7 +479,9 @@ def make_graphed_callables(
 
     Drop-in superset of :func:`torch.cuda.make_graphed_callables` (PyTorch
     v2.11.0 semantics). Enhancements are additive keyword arguments; a
-    torch-native call sees identical behavior.
+    torch-native call sees identical behavior, except that callables that are
+    all in inference mode are captured forward-only and mixed training and
+    inference tuples are rejected.
 
     Each graphed callable's forward pass runs its source callable's
     forward CUDA work as a CUDA graph inside a single autograd node.
@@ -482,8 +501,9 @@ def make_graphed_callables(
             If a single callable was passed, ``sample_args`` must be a single tuple of argument Tensors.
             If a tuple of callables was passed, ``sample_args`` must be a tuple of equally many
             tuples of argument Tensors.
-        num_warmup_iters (int): The number of warmup iterations. Currently, ``DataDistributedParallel`` needs
-            11 iterations for warm up. Default: ``3``.
+        num_warmup_iters (int): The number of warmup iterations. Zero is supported when callers
+            have already completed any required lazy initialization outside this helper. Currently,
+            ``DataDistributedParallel`` needs 11 iterations for warm up. Default: ``3``.
         allow_unused_input (bool): If False, specifying inputs that were not used when computing outputs
             (and therefore their grad is always zero) is an error. Defaults to False.
         pool (optional): Token (returned by :func:`torch.cuda.graph_pool_handle` or
@@ -520,6 +540,11 @@ def make_graphed_callables(
     .. warning::
         The automatic mixed precision is supported in :func:`~make_graphed_callables` only with disabled
         caching. The context manager `torch.cuda.amp.autocast()` must have `cache_enabled=False`.
+
+    .. note::
+        All module callables must be in the same training state. If they are all in evaluation
+        mode, only their forward graphs are captured and calling backward on a graphed result
+        raises an inference-mode error. A plain Python callable counts as training.
     """
 
     return _make_graphed_callables(

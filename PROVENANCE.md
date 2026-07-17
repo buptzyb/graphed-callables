@@ -52,6 +52,7 @@ self-contained support domains are extracted.
 | C2 | standalone `make_graphed_callables` + capture flags | PyTorch `v2.11.0` graphs.py + TE #575 flags (Apache-2.0) |
 | C3 | GC guard around capture (revived) | TE #2092 (Apache-2.0) |
 | C4 | single ordered backbone; synthetic schedule and size validation | TE `v2.16` ordered capture path (Apache-2.0) |
+| C5 | inference capture and zero-warmup boundary | TE `v2.16` (history: #1355 and #1095; Apache-2.0) |
 
 ## Recorded decisions
 
@@ -70,3 +71,4 @@ self-contained support domains are extracted.
 | Re-graphing an already-graphed module chains wrappers and replays the old graph inside capture | torch-native forward swap |
 | Duplicate module objects in `callables` both drive the last graph and overwrite attributes | torch-native forward swap |
 | CPU sample tensors are not rejected before CUDA capture | torch-native validation behavior |
+| Negative `num_warmup_iters` values are accepted as an empty warmup range | torch-native range behavior |

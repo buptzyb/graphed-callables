@@ -7,7 +7,7 @@ This is a standalone repository maintained as two stacked branches:
 - **`core`** is the pure-PyTorch base and never imports TransformerEngine.
 - **`te`** builds on `core` with optional TE-parity integrations.
 
-**Status:** C4 core with one release-shaped ordered capture backbone and
+**Status:** C5 core with ordered training/inference capture boundaries and
 byte-pinned PyTorch v2.11 and TransformerEngine v2.16 reference snapshots.
 See `PROVENANCE.md` for the upstream baselines and commit map.
 
@@ -20,6 +20,8 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
 - Single ordered capture backbone with a synthetic one-chunk schedule; the
   internal legacy no-order capture implementation is removed, and callable /
   sample tuple counts are validated at the schedule boundary.
+- All-eval tuples capture forward-only, mixed train/eval tuples fail fast, and
+  `num_warmup_iters=0` is supported after caller-managed lazy initialization.
 
 ## Source layout
 
@@ -30,8 +32,7 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
 ## Roadmap
 
 - **`core`** — planned generic enhancements on the PyTorch `v2.11.0` baseline:
-  inference-mode graphing and zero-warmup boundaries, `sample_kwargs`,
-  parameter-grad lifetime fix, capture-time/warmup hooks,
+  `sample_kwargs`, parameter-grad lifetime fix, capture-time/warmup hooks,
   `retain_graph_in_backward`, recompute-compatible backward harvesting,
   interleaved pipeline capture (`_order`), static buffer reuse, replay
   stream/event control, graph `reset()`.
