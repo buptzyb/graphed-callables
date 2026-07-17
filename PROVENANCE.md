@@ -53,6 +53,7 @@ self-contained support domains are extracted.
 | C3 | GC guard around capture (revived) | TE #2092 (Apache-2.0) |
 | C4 | single ordered backbone; synthetic schedule and size validation | TE `v2.16` ordered capture path (Apache-2.0) |
 | C5 | inference capture and zero-warmup boundary | TE `v2.16` (history: #1355 and #1095; Apache-2.0) |
+| C6 | `sample_kwargs` pytrees and replay structure guards | TE `v2.16` kwargs path (history: #945; Apache-2.0) plus project-owned validation |
 
 ## Recorded decisions
 

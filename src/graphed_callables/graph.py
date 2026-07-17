@@ -91,6 +91,7 @@ def make_graphed_callables(
     num_warmup_iters: int = 3,
     allow_unused_input: bool = False,
     pool: _POOL_HANDLE | None = None,
+    sample_kwargs: dict[str, object] | None = None,
 ) -> _ModuleOrCallable: ...
 
 
@@ -101,6 +102,7 @@ def make_graphed_callables(
     num_warmup_iters: int = 3,
     allow_unused_input: bool = False,
     pool: _POOL_HANDLE | None = None,
+    sample_kwargs: tuple[dict[str, object], ...] | None = None,
 ) -> tuple[_ModuleOrCallable, ...]: ...
 
 
@@ -110,6 +112,7 @@ def _make_graphed_callables(
     num_warmup_iters: int = 3,
     allow_unused_input: bool = False,
     pool: _POOL_HANDLE | None = None,
+    sample_kwargs: dict[str, object] | tuple[dict[str, object], ...] | None = None,
 ) -> _ModuleOrCallable | tuple[_ModuleOrCallable, ...]:
     """Helper method for `make_graphed_callables`."""
     if torch.is_autocast_enabled() and torch.is_autocast_cache_enabled():
@@ -144,9 +147,47 @@ def _make_graphed_callables(
             f"but got {len(_sample_args)} sample_args for {len(callables)} callables"
         )
 
-    flatten_sample_args = []
+    # Keyword inputs (TE #945). Keep capture-time top-level key order so replay
+    # is independent of the caller's keyword order.
+    _sample_kwargs: tuple[dict[str, object], ...]
+    if sample_kwargs is None:
+        _sample_kwargs = tuple({} for _ in callables)
+    elif just_one_callable:
+        if not isinstance(sample_kwargs, dict):
+            raise TypeError(
+                "With a single callable, sample_kwargs must be a dict, got"
+                f" {type(sample_kwargs).__name__}."
+            )
+        _sample_kwargs = (sample_kwargs,)
+    else:
+        if not isinstance(sample_kwargs, tuple) or not all(
+            isinstance(kwargs, dict) for kwargs in sample_kwargs
+        ):
+            raise TypeError(
+                "With a tuple of callables, sample_kwargs must be a tuple of dicts."
+            )
+        _sample_kwargs = sample_kwargs
+    if len(_sample_kwargs) != len(callables):
+        raise ValueError(
+            "Expected sample_kwargs to have the same length as callables, "
+            f"but got {len(_sample_kwargs)} sample_kwargs for {len(callables)} callables"
+        )
+    if not all(
+        isinstance(key, str) for kwargs in _sample_kwargs for key in kwargs
+    ):
+        raise TypeError("sample_kwargs keys must all be strings.")
+    per_callable_kwargs_keys = [list(kwargs) for kwargs in _sample_kwargs]
 
-    for c, args in zip(callables, _sample_args):
+    flatten_sample_args = []
+    per_callable_args_specs = []
+    per_callable_kwargs_specs = []
+
+    for c, args, kwargs, kwargs_keys in zip(
+        callables,
+        _sample_args,
+        _sample_kwargs,
+        per_callable_kwargs_keys,
+    ):
         if isinstance(c, torch.nn.Module):
             if not (
                 len(c._backward_hooks) == 0
@@ -163,16 +204,22 @@ def _make_graphed_callables(
                     + ":func:`~make_graphed_callables`, only parameters may be trainable. All buffers must have "
                     + "``requires_grad=False``."
                 )
-        flatten_arg = torch.utils._pytree.arg_tree_leaves(*args)
-        flatten_sample_args.append(tuple(flatten_arg))
-        if not all(isinstance(arg, torch.Tensor) for arg in flatten_arg):
+        flatten_arg, args_spec = torch.utils._pytree.tree_flatten(args)
+        flatten_kwarg, kwargs_spec = torch.utils._pytree.tree_flatten(
+            [kwargs[key] for key in kwargs_keys]
+        )
+        flatten_input = flatten_arg + flatten_kwarg
+        flatten_sample_args.append(tuple(flatten_input))
+        per_callable_args_specs.append(args_spec)
+        per_callable_kwargs_specs.append(kwargs_spec)
+        if not all(isinstance(arg, torch.Tensor) for arg in flatten_input):
             raise AssertionError(
-                "In the beta API, sample_args "
+                "In the beta API, sample_args and sample_kwargs "
                 + "for each callable must contain only Tensors. Other types are not allowed."
             )
 
-    # If a callable is an nn.Module, its graph's full input surface is the args the user explicitly
-    # passes to forward (ie, its sample_args) AND the module's parameter attributes.
+    # A module graph's full input surface is the positional and sampled-keyword
+    # leaves the user passes to forward, plus the module's parameters.
     per_callable_len_user_args = [len(args) for args in flatten_sample_args]
     per_callable_module_params = [
         tuple(c.parameters()) if isinstance(c, torch.nn.Module) else ()
@@ -242,9 +289,10 @@ def _make_graphed_callables(
     with torch.cuda.stream(torch.cuda.Stream()):
         for func_idx, func in zip(warmup_func_idx, warmup_func):
             args = _sample_args[func_idx]
+            kwargs = _sample_kwargs[func_idx]
             static_input_surface = per_callable_static_input_surfaces[func_idx]
             for _ in range(num_warmup_iters):
-                outputs = torch.utils._pytree.tree_leaves(func(*args))
+                outputs = torch.utils._pytree.tree_leaves(func(*args, **kwargs))
                 outputs_grad = tuple(o for o in outputs if o.requires_grad)
                 if is_training and len(outputs_grad) > 0:
                     grad_inputs = torch.autograd.grad(
@@ -282,9 +330,10 @@ def _make_graphed_callables(
                     _prefix_num_layers[m_chunk] * num_microbatches
                 ) + (fwd_idx[m_chunk] * _num_layers_per_chunk[m_chunk] + l_no)
                 args = _sample_args[per_callable_fwd_idx]
+                kwargs = _sample_kwargs[per_callable_fwd_idx]
                 fwd_graph = fwd_graphs[per_callable_fwd_idx]
                 with _graph_context_wrapper(fwd_graph, pool=mempool):
-                    func_outputs = func(*args)
+                    func_outputs = func(*args, **kwargs)
 
                 flatten_outputs, spec = torch.utils._pytree.tree_flatten(
                     func_outputs
@@ -358,6 +407,9 @@ def _make_graphed_callables(
         bwd_graph: torch.cuda.CUDAGraph,
         module_params: tuple[torch.nn.Parameter, ...],
         len_user_args: int,
+        kwargs_keys: list[str],
+        args_spec: torch.utils._pytree.TreeSpec,
+        kwargs_spec: torch.utils._pytree.TreeSpec,
         output_unflatten_spec: torch.utils._pytree.TreeSpec,
         static_input_surface: tuple[Tensor, ...],
         static_outputs: tuple[Tensor, ...],
@@ -367,7 +419,7 @@ def _make_graphed_callables(
         class Graphed(torch.autograd.Function):
             @staticmethod
             def forward(ctx: object, *inputs: Tensor) -> tuple[Tensor, ...]:
-                # At this stage, only the user args may (potentially) be new tensors.
+                # At this stage, only user-input leaves may be new tensors.
                 for i in range(len_user_args):
                     if static_input_surface[i].data_ptr() != inputs[i].data_ptr():
                         static_input_surface[i].copy_(inputs[i])
@@ -408,11 +460,50 @@ def _make_graphed_callables(
                     b.detach() if b is not None else b for b in static_grad_inputs
                 )
 
-        def functionalized(*user_args: object) -> object:
+        def functionalized(*user_args: object, **user_kwargs: object) -> object:
             # Runs the autograd function with inputs == all inputs to the graph that might require grad
-            # (explicit user args + module parameters)
+            # (positional leaves + sampled-keyword leaves + module parameters)
             # Assumes module params didn't change since capture.
-            flatten_user_args = torch.utils._pytree.arg_tree_leaves(*user_args)
+            if not kwargs_keys and user_kwargs:
+                raise TypeError(
+                    "got unexpected keyword arguments"
+                    f" {sorted(user_kwargs)}; this callable was graphed without"
+                    " sample_kwargs"
+                )
+            for key in kwargs_keys:
+                if key not in user_kwargs:
+                    raise TypeError(
+                        f"Keyword argument '{key}' was in sample_kwargs at capture"
+                        " time but was not provided at replay."
+                    )
+
+            flatten_user_args, replay_args_spec = torch.utils._pytree.tree_flatten(
+                user_args
+            )
+            flatten_user_kwargs, replay_kwargs_spec = (
+                torch.utils._pytree.tree_flatten(
+                    [user_kwargs[key] for key in kwargs_keys]
+                )
+            )
+            if replay_args_spec != args_spec:
+                raise ValueError(
+                    "Replay positional argument structure does not match sample_args."
+                )
+            if replay_kwargs_spec != kwargs_spec:
+                raise ValueError(
+                    "Replay keyword argument structure does not match sample_kwargs."
+                )
+            flatten_user_args.extend(flatten_user_kwargs)
+            if not all(
+                isinstance(user_input, torch.Tensor)
+                for user_input in flatten_user_args
+            ):
+                raise TypeError("Every replay input leaf must be a Tensor.")
+            if len(flatten_user_args) != len_user_args:
+                raise ValueError(
+                    f"Replay got {len(flatten_user_args)} input tensors but the"
+                    f" graph was captured with {len_user_args}."
+                )
             out = Graphed.apply(*(tuple(flatten_user_args) + module_params))
             return torch.utils._pytree.tree_unflatten(out, output_unflatten_spec)
 
@@ -426,6 +517,9 @@ def _make_graphed_callables(
             bwd_graphs[i],
             per_callable_module_params[i],
             per_callable_len_user_args[i],
+            per_callable_kwargs_keys[i],
+            per_callable_args_specs[i],
+            per_callable_kwargs_specs[i],
             per_callable_output_unflatten_spec[i],
             per_callable_static_input_surfaces[i],
             per_callable_static_outputs[i],
@@ -474,6 +568,7 @@ def make_graphed_callables(
     num_warmup_iters: int = 3,
     allow_unused_input: bool = False,
     pool: _POOL_HANDLE | None = None,
+    sample_kwargs: dict[str, object] | tuple[dict[str, object], ...] | None = None,
 ) -> _ModuleOrCallable | tuple[_ModuleOrCallable, ...]:
     r"""Accept callables (functions or :class:`nn.Module<torch.nn.Module>`\ s) and returns graphed versions.
 
@@ -509,13 +604,18 @@ def make_graphed_callables(
         pool (optional): Token (returned by :func:`torch.cuda.graph_pool_handle` or
             :meth:`other_Graph_instance.pool()<torch.cuda.CUDAGraph.pool>`) that hints this graph may share memory
             with the indicated pool.
+        sample_kwargs (dict, or tuple of dicts, optional): Sample keyword-input pytrees for
+            each callable. Their Tensor leaves join the static input surface in capture-time
+            key order. Replay must provide the same keys and the same positional and keyword
+            pytree structures; top-level keyword order is irrelevant and extra keys are ignored.
 
     .. note::
-        The ``requires_grad`` state of each Tensor in ``sample_args`` must match the state
-        that's expected for the corresponding real input in the training loop.
+        The ``requires_grad`` state of each Tensor leaf in ``sample_args`` and
+        ``sample_kwargs`` must match the state expected for the corresponding real input.
 
     .. warning::
-        ``sample_args`` for each callable must contain only Tensors. Other types are not allowed.
+        Every leaf in ``sample_args`` and ``sample_kwargs`` must be a Tensor. Other leaf
+        types are not allowed.
 
     .. warning::
         Returned callables do not support higher order differentiation (e.g., double backward).
@@ -534,8 +634,8 @@ def make_graphed_callables(
         through :func:`~make_graphed_callables` is allowed.
 
     .. warning::
-        When running a graphed callable, you must pass its arguments in the same order and format
-        they appeared in that callable's ``sample_args``.
+        When running a graphed callable, positional and sampled-keyword inputs must have the
+        same pytree structures they had in ``sample_args`` and ``sample_kwargs``.
 
     .. warning::
         The automatic mixed precision is supported in :func:`~make_graphed_callables` only with disabled
@@ -553,4 +653,5 @@ def make_graphed_callables(
         num_warmup_iters=num_warmup_iters,
         allow_unused_input=allow_unused_input,
         pool=pool,
+        sample_kwargs=sample_kwargs,
     )

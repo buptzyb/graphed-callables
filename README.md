@@ -7,7 +7,7 @@ This is a standalone repository maintained as two stacked branches:
 - **`core`** is the pure-PyTorch base and never imports TransformerEngine.
 - **`te`** builds on `core` with optional TE-parity integrations.
 
-**Status:** C5 core with ordered training/inference capture boundaries and
+**Status:** C6 core with keyword-input pytrees and replay structure guards plus
 byte-pinned PyTorch v2.11 and TransformerEngine v2.16 reference snapshots.
 See `PROVENANCE.md` for the upstream baselines and commit map.
 
@@ -22,6 +22,8 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
   sample tuple counts are validated at the schedule boundary.
 - All-eval tuples capture forward-only, mixed train/eval tuples fail fast, and
   `num_warmup_iters=0` is supported after caller-managed lazy initialization.
+- `sample_kwargs` adds keyword-input pytrees; replay validates positional and
+  sampled-keyword structure while ignoring top-level keyword ordering.
 
 ## Source layout
 
@@ -32,10 +34,10 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
 ## Roadmap
 
 - **`core`** — planned generic enhancements on the PyTorch `v2.11.0` baseline:
-  `sample_kwargs`, parameter-grad lifetime fix, capture-time/warmup hooks,
+  parameter-grad lifetime fix, capture-time/warmup hooks,
   `retain_graph_in_backward`, recompute-compatible backward harvesting,
-  interleaved pipeline capture (`_order`), static buffer reuse, replay
-  stream/event control, graph `reset()`.
+  interleaved pipeline capture (`_order`), static buffer reuse, replay stream/event
+  control, graph `reset()`.
 - **`te`** — planned TE-parity stack: `backward_dw` (import-free protocol), FP8/FP4
   recipe options, TE RNG tracker, TE module-state save/restore.
 

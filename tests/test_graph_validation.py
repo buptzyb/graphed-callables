@@ -44,6 +44,9 @@ def test_base_signature_matches_torch_native():
     assert [(p.name, p.default) for p in ours_params] == [
         (p.name, p.default) for p in native_params
     ]
+    additive_parameter = list(ours.parameters.values())[len(native_params)]
+    assert additive_parameter.name == "sample_kwargs"
+    assert additive_parameter.default is None
 
 
 def test_preregistered_module_hooks_rejected():
@@ -84,6 +87,41 @@ def test_sample_args_count_must_match_callables():
     args = ((torch.randn(2, 4, requires_grad=True),),)
     with pytest.raises(ValueError, match="1 sample_args for 2 callables"):
         make_graphed_callables(modules, args)
+
+
+def test_sample_kwargs_count_must_match_callables():
+    modules = (torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+    args = ((torch.randn(2, 4, requires_grad=True),),) * 2
+    with pytest.raises(ValueError, match="1 sample_kwargs for 2 callables"):
+        make_graphed_callables(
+            modules, args, sample_kwargs=({"scale": torch.ones(1)},)
+        )
+
+
+def test_sample_kwargs_container_type_is_validated():
+    linear = torch.nn.Linear(4, 4)
+    args = (torch.randn(2, 4, requires_grad=True),)
+    with pytest.raises(TypeError, match="single callable.*dict"):
+        make_graphed_callables(linear, args, sample_kwargs=())
+    with pytest.raises(TypeError, match="tuple of dicts"):
+        make_graphed_callables((linear,), (args,), sample_kwargs={})
+
+
+def test_sample_kwargs_keys_must_be_strings():
+    linear = torch.nn.Linear(4, 4)
+    args = (torch.randn(2, 4, requires_grad=True),)
+    with pytest.raises(TypeError, match="keys must all be strings"):
+        make_graphed_callables(linear, args, sample_kwargs={1: torch.ones(1)})
+
+
+def test_non_tensor_sample_kwargs_rejected():
+    linear = torch.nn.Linear(4, 4)
+    with pytest.raises(AssertionError, match="only Tensors"):
+        make_graphed_callables(
+            linear,
+            (torch.randn(2, 4, requires_grad=True),),
+            sample_kwargs={"payload": {"bad_leaf": "not a tensor"}},
+        )
 
 
 def test_non_tensor_sample_args_rejected():
