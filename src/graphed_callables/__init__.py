@@ -1,8 +1,7 @@
-"""Standalone CUDA graphed-callable helpers.
+"""Standalone PyTorch CUDA graphed-callable helpers."""
 
-Runtime functionality is introduced by the feature commits after C0.
-"""
+from .graph import make_graphed_callables
 
 __version__ = "0.2.0.dev0"
 
-__all__ = ["__version__"]
+__all__ = ["__version__", "make_graphed_callables"]
