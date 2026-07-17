@@ -7,7 +7,7 @@ This is a standalone repository maintained as two stacked branches:
 - **`core`** is the pure-PyTorch base and never imports TransformerEngine.
 - **`te`** builds on `core` with optional TE-parity integrations.
 
-**Status:** C7 core with lifetime-safe returned parameter gradients plus
+**Status:** C8 core with simplified capture-time hooks and global warmup hooks plus
 byte-pinned PyTorch v2.11 and TransformerEngine v2.16 reference snapshots.
 See `PROVENANCE.md` for the upstream baselines and commit map.
 
@@ -26,18 +26,23 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
   sampled-keyword structure while ignoring top-level keyword ordering.
 - Returned parameter gradients are cloned by default so later replays cannot
   overwrite retained `.grad` or hook tensors (TE PR #2937).
+- `capture_time_hooks` provides four per-callable capture phases derived from
+  TE PR #2831. Hooks receive only the original callable, run outside CUDA graph
+  capture, must return `None`, and are never replayed. No-argument
+  `pre_warmup_hook` and `post_warmup_hook` bracket the complete warmup phase once.
+  Every warmup iteration follows the complete ordered forward/backward schedule.
 
 ## Source layout
 
 - `graph.py` keeps the public overloads, public `make_graphed_callables`,
   TE-aligned `_make_graphed_callables`, and the complete ordered capture/replay
   spine.
+- `_hooks.py` owns capture-time hook containers and validation.
 
 ## Roadmap
 
 - **`core`** — planned generic enhancements on the PyTorch `v2.11.0` baseline:
-  capture-time/warmup hooks, `retain_graph_in_backward`,
-  recompute-compatible backward harvesting,
+  `retain_graph_in_backward`, recompute-compatible backward harvesting,
   interleaved pipeline capture (`_order`), static buffer reuse, replay stream/event
   control, graph `reset()`.
 - **`te`** — planned TE-parity stack: `backward_dw` (import-free protocol), FP8/FP4

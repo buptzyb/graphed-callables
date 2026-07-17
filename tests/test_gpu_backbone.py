@@ -91,12 +91,12 @@ def test_capture_order_fwd_then_reverse_bwd():
         (torch.randn(4, 16, device="cuda", requires_grad=True),) for _ in range(2)
     )
     make_graphed_callables(ms, args, num_warmup_iters=1)
-    # warmup (callable-outer): f0,b0,f1,b1; capture: f0,f1 then b1,b0
+    # TE PR #2831 makes warmup follow the same complete schedule as capture.
     assert records == [
         ("fwd", 0),
-        ("bwd", 0),
         ("fwd", 1),
         ("bwd", 1),
+        ("bwd", 0),
         ("fwd", 0),
         ("fwd", 1),
         ("bwd", 1),

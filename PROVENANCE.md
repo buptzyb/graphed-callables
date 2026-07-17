@@ -42,6 +42,7 @@ self-contained support domains are extracted.
 | Runtime file | Responsibility | Upstream mapping |
 |--------------|----------------|------------------|
 | `graph.py` | Public overloads and `make_graphed_callables`; TE-aligned `_make_graphed_callables` capture/order/replay spine | PyTorch v2.11 and TE v2.16 mappings below |
+| `_hooks.py` | Capture-time hook container types and validation | TE PR #2831 and TE v2.16 warmup hooks |
 
 ## Commit map
 
@@ -55,6 +56,7 @@ self-contained support domains are extracted.
 | C5 | inference capture and zero-warmup boundary | TE `v2.16` (history: #1355 and #1095; Apache-2.0) |
 | C6 | `sample_kwargs` pytrees and replay structure guards | TE `v2.16` kwargs path (history: #945; Apache-2.0) plus project-owned validation |
 | C7 | lifetime-safe returned parameter gradients | TE PR #2937 @ `cd25689560dd3564cca44d89149ffc009c23153b` (Apache-2.0); public parameter renamed for release |
+| C8 | simplified capture-time hooks, global warmup hooks, and full-schedule warmup iterations | TE PR #2831 @ `9ad510399a71b2273a35f1caba9393ff771fcc82` plus TE v2.16 warmup hooks (Apache-2.0); project-reviewed single-argument hook contract |
 
 ## Recorded decisions
 

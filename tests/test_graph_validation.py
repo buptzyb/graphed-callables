@@ -51,6 +51,12 @@ def test_base_signature_matches_torch_native():
     assert clone_parameter.name == "clone_param_grads_on_return"
     assert clone_parameter.default is True
     assert f"_{clone_parameter.name}" not in ours.parameters
+    hook_parameters = list(ours.parameters.values())[len(native_params) + 2 :]
+    assert [(parameter.name, parameter.default) for parameter in hook_parameters] == [
+        ("pre_warmup_hook", None),
+        ("post_warmup_hook", None),
+        ("capture_time_hooks", None),
+    ]
 
 
 def test_preregistered_module_hooks_rejected():
@@ -59,6 +65,36 @@ def test_preregistered_module_hooks_rejected():
     x = torch.randn(2, 4, requires_grad=True)
     with pytest.raises(AssertionError, match="must not have hooks"):
         make_graphed_callables(lin, (x,))
+
+
+def test_preregistered_module_backward_pre_hooks_rejected():
+    lin = torch.nn.Linear(4, 4)
+    lin.register_full_backward_pre_hook(lambda module, grad_output: None)
+    x = torch.randn(2, 4, requires_grad=True)
+    with pytest.raises(AssertionError, match="must not have hooks"):
+        make_graphed_callables(lin, (x,))
+
+
+@pytest.mark.parametrize(
+    ("capture_time_hooks", "error", "message"),
+    [
+        ((), TypeError, "must be a list"),
+        ([], ValueError, "0 entries but there are 1 callables"),
+        ([42], TypeError, "entries must be dicts or None"),
+        ([{"forward_hooks_with_kwargs": {}}], ValueError, "Unknown.*keys"),
+        ([{"forward_hooks": []}], TypeError, "must be a dict"),
+        ([{"forward_hooks": {"bad": 42}}], TypeError, "must be callable"),
+    ],
+)
+def test_capture_time_hook_containers_are_validated(
+    capture_time_hooks, error, message
+):
+    linear = torch.nn.Linear(4, 4)
+    args = (torch.randn(2, 4, requires_grad=True),)
+    with pytest.raises(error, match=message):
+        make_graphed_callables(
+            linear, args, capture_time_hooks=capture_time_hooks
+        )
 
 
 def test_trainable_buffer_rejected():
