@@ -7,7 +7,7 @@ This is a standalone repository maintained as two stacked branches:
 - **`core`** is the pure-PyTorch base and never imports TransformerEngine.
 - **`te`** builds on `core` with optional TE-parity integrations.
 
-**Status:** C13 core with explicit replay stream/event synchronization plus
+**Status:** complete C0-C14 core stack with graphed-callable reset plus
 byte-pinned PyTorch v2.11 and TransformerEngine v2.16 reference snapshots.
 See `PROVENANCE.md` for the upstream baselines and commit map.
 
@@ -50,6 +50,9 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
   `cuda_graph_stream`/`cuda_graph_event` kwargs. A side stream first waits for
   the caller; afterwards the caller waits either a user-managed external graph
   event or, by default, the complete replay stream for both forward and backward.
+- Every returned graphed callable has a per-invocation `reset()` method that
+  releases its captured forward and backward graphs. Plain-callable and explicit
+  ordered wrappers can then be captured again from their original callables.
 
 ## Source layout
 
@@ -59,10 +62,9 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
 - `_hooks.py` owns capture-time hook containers and validation.
 - `_buffers.py` owns static-buffer weak-reference helpers.
 
-## Roadmap
+## Branches
 
-- **`core`** — planned generic enhancements on the PyTorch `v2.11.0` baseline:
-  graph `reset()`.
+- **`core`** — complete pure-PyTorch C0-C14 stack.
 - **`te`** — planned TE-parity stack: `backward_dw` (import-free protocol), FP8/FP4
   recipe options, TE RNG tracker, TE module-state save/restore.
 

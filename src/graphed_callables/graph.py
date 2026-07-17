@@ -1172,6 +1172,18 @@ def _make_graphed_callables(
         else:
             ret.append(graphed)
 
+        def make_reset(graph_idx: int) -> Callable[[], None]:
+            """Bind graph lifetime control to one captured invocation."""
+
+            def reset() -> None:
+                """Release this invocation's captured CUDA graphs."""
+                fwd_graphs[graph_idx].reset()
+                bwd_graphs[graph_idx].reset()
+
+            return reset
+
+        setattr(ret[-1], "reset", make_reset(i))
+
     if just_one_callable:
         return ret[0]
 
@@ -1285,6 +1297,15 @@ def make_graphed_callables(
             the captured graph. With a non-current replay stream, the caller stream
             waits this event after replay is enqueued instead of waiting for the entire
             replay stream. If omitted, the caller waits the full stream.
+
+    Returned callable methods:
+        reset(): Release this invocation's captured forward and backward CUDA
+            graphs. Replay through that wrapper then raises because its graphs no
+            longer exist. Plain callables and explicit-``_order`` wrappers can be
+            captured again from their original callable. A module captured without
+            ``_order`` cannot be recaptured in place after reset because its
+            ``forward`` remains replaced by the retired graph wrapper; use a fresh
+            module instead.
 
     .. note::
         The ``requires_grad`` state of each Tensor leaf in ``sample_args`` and
