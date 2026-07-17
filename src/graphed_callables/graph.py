@@ -110,6 +110,8 @@ def _make_graphed_callables(
     allow_unused_input: bool = False,
     pool: _POOL_HANDLE | None = None,
     sample_kwargs: dict[str, object] | tuple[dict[str, object], ...] | None = None,
+    _order: list[int] | None = None,
+    _num_layers_per_chunk: int | list[int] | None = None,
     retain_graph_in_backward: bool = False,
     _rng_guard: _GeneratorStateGuard,
     pre_warmup_hook: Callable[[], None] | None = None,
@@ -142,17 +144,134 @@ def _make_graphed_callables(
             "training or all in inference mode."
         )
 
-    if len(_sample_args) != len(callables):
-        raise ValueError(
-            "Expected sample_args to have the same length as callables, "
-            f"but got {len(_sample_args)} sample_args for {len(callables)} callables"
-        )
+    # Canonicalize both public modes onto TE's ordered layout. A torch-style
+    # call becomes one chunk and one microbatch; explicit schedules use the
+    # same warmup and capture loops with chunk-major invocation samples.
+    order_was_none = _order is None
+    if order_was_none:
+        if len(_sample_args) != len(callables):
+            raise ValueError(
+                "Expected sample_args to have the same length as callables, "
+                f"but got {len(_sample_args)} sample_args for {len(callables)} callables"
+            )
+        num_model_chunks = 1
+        num_microbatches = 1
+        canonical_num_layers_per_chunk = [len(callables)]
+        canonical_order = [1, -1]
+    else:
+        if just_one_callable:
+            raise ValueError(
+                "_order requires a tuple of callables with per-invocation sample_args."
+            )
+        if not isinstance(_order, list):
+            raise TypeError("_order must be a list of non-zero integers.")
+        if not _order:
+            raise ValueError("_order must not be empty.")
+        if not all(
+            isinstance(chunk_id, int) and not isinstance(chunk_id, bool)
+            for chunk_id in _order
+        ):
+            raise ValueError("_order must contain only non-zero integers.")
+        if any(chunk_id == 0 for chunk_id in _order):
+            raise ValueError("_order entries must be non-zero.")
+
+        positive_chunk_ids = [chunk_id for chunk_id in _order if chunk_id > 0]
+        if not positive_chunk_ids:
+            raise ValueError("_order must contain at least one forward chunk id.")
+        num_model_chunks = max(positive_chunk_ids)
+        if any(abs(chunk_id) > num_model_chunks for chunk_id in _order):
+            raise ValueError(
+                f"Invalid _order {_order}: chunk ids must be within "
+                f"[-{num_model_chunks}, {num_model_chunks}]."
+            )
+        num_microbatches = len(_order) // num_model_chunks // 2
+        expected_order_length = num_model_chunks * num_microbatches * 2
+        if num_microbatches == 0 or expected_order_length != len(_order):
+            raise ValueError(
+                "Invalid _order: expected num_model_chunks "
+                f"({num_model_chunks}) * num_microbatches ({num_microbatches}) "
+                f"* 2 == len(_order) ({len(_order)})."
+            )
+        for chunk_id in range(1, num_model_chunks + 1):
+            forward_count = _order.count(chunk_id)
+            backward_count = _order.count(-chunk_id)
+            if (
+                forward_count != num_microbatches
+                or backward_count != num_microbatches
+            ):
+                raise ValueError(
+                    f"Invalid _order: chunk {chunk_id} must appear exactly "
+                    f"{num_microbatches} times forward ({forward_count}) and "
+                    f"backward ({backward_count})."
+                )
+
+        if _num_layers_per_chunk is None:
+            invocation_groups = num_model_chunks * num_microbatches
+            if (
+                len(_sample_args) < invocation_groups
+                or len(_sample_args) % invocation_groups != 0
+            ):
+                raise ValueError(
+                    "Cannot derive layers per chunk: len(sample_args) must be "
+                    f"a positive multiple of {invocation_groups}; got "
+                    f"{len(_sample_args)}. Pass _num_layers_per_chunk for "
+                    "uneven chunks."
+                )
+            num_layers = len(_sample_args) // invocation_groups
+            canonical_num_layers_per_chunk = [num_layers] * num_model_chunks
+        elif isinstance(_num_layers_per_chunk, int) and not isinstance(
+            _num_layers_per_chunk, bool
+        ):
+            if _num_layers_per_chunk <= 0:
+                raise ValueError("_num_layers_per_chunk entries must be positive.")
+            canonical_num_layers_per_chunk = [
+                _num_layers_per_chunk
+            ] * num_model_chunks
+        else:
+            if not isinstance(_num_layers_per_chunk, list):
+                raise TypeError(
+                    "_num_layers_per_chunk must be an int, a list of ints, or None."
+                )
+            if len(_num_layers_per_chunk) != num_model_chunks:
+                raise ValueError(
+                    "If _num_layers_per_chunk is provided, it must be an "
+                    f"integer or a list of {num_model_chunks} integers, but "
+                    f"got {_num_layers_per_chunk}."
+                )
+            if not all(
+                isinstance(num_layers, int)
+                and not isinstance(num_layers, bool)
+                and num_layers > 0
+                for num_layers in _num_layers_per_chunk
+            ):
+                raise ValueError(
+                    "_num_layers_per_chunk entries must be positive integers."
+                )
+            canonical_num_layers_per_chunk = list(_num_layers_per_chunk)
+
+        total_num_layers = sum(canonical_num_layers_per_chunk)
+        if len(callables) != total_num_layers:
+            raise ValueError(
+                f"Callables should have {total_num_layers} entries when "
+                f"_order is provided, but got {len(callables)}."
+            )
+        expected_sample_args = total_num_layers * num_microbatches
+        if len(_sample_args) != expected_sample_args:
+            raise ValueError(
+                f"Expected {expected_sample_args} sample_args for _order, "
+                f"but got {len(_sample_args)}."
+            )
+        canonical_order = list(_order)
+
+    _prefix_num_layers = [0]
+    for num_layers in canonical_num_layers_per_chunk:
+        _prefix_num_layers.append(_prefix_num_layers[-1] + num_layers)
 
     # Preserve capture-time top-level key order so replay is independent of
     # the caller's keyword ordering while retaining each value's pytree shape.
     _sample_kwargs: tuple[dict[str, object], ...]
     if sample_kwargs is None:
-        _sample_kwargs = tuple({} for _ in callables)
+        _sample_kwargs = tuple({} for _ in _sample_args)
     elif just_one_callable:
         if not isinstance(sample_kwargs, dict):
             raise TypeError(
@@ -168,10 +287,16 @@ def _make_graphed_callables(
                 "With a tuple of callables, sample_kwargs must be a tuple of dicts."
             )
         _sample_kwargs = sample_kwargs
-    if len(_sample_kwargs) != len(callables):
+    if len(_sample_kwargs) != len(_sample_args):
+        if order_was_none:
+            raise ValueError(
+                "Expected sample_kwargs to have the same length as callables, "
+                f"but got {len(_sample_kwargs)} sample_kwargs for "
+                f"{len(callables)} callables"
+            )
         raise ValueError(
-            "Expected sample_kwargs to have the same length as callables, "
-            f"but got {len(_sample_kwargs)} sample_kwargs for {len(callables)} callables"
+            "With _order, sample_kwargs and sample_args must have the same "
+            f"length, but got {len(_sample_kwargs)} and {len(_sample_args)}."
         )
     if not all(isinstance(key, str) for kwargs in _sample_kwargs for key in kwargs):
         raise TypeError("sample_kwargs keys must all be strings.")
@@ -196,16 +321,7 @@ def _make_graphed_callables(
                     f"capture_time_hooks {hook_name} must return None."
                 )
 
-    flatten_sample_args = []
-    per_callable_args_specs = []
-    per_callable_kwargs_specs = []
-
-    for c, args, kwargs, kwargs_keys in zip(
-        callables,
-        _sample_args,
-        _sample_kwargs,
-        per_callable_kwargs_keys,
-    ):
+    for c in callables:
         if isinstance(c, torch.nn.Module):
             if not (
                 len(c._backward_hooks) == 0
@@ -223,6 +339,15 @@ def _make_graphed_callables(
                     + ":func:`~make_graphed_callables`, only parameters may be trainable. All buffers must have "
                     + "``requires_grad=False``."
                 )
+
+    flatten_sample_args = []
+    per_callable_args_specs = []
+    per_callable_kwargs_specs = []
+    for args, kwargs, kwargs_keys in zip(
+        _sample_args,
+        _sample_kwargs,
+        per_callable_kwargs_keys,
+    ):
         flatten_arg, args_spec = torch.utils._pytree.tree_flatten(args)
         flatten_kwarg, kwargs_spec = torch.utils._pytree.tree_flatten(
             [kwargs[key] for key in kwargs_keys]
@@ -250,23 +375,30 @@ def _make_graphed_callables(
                     "harvesting reads input.grad."
                 )
 
-    # A module graph's full input surface is all positional and sampled-keyword
-    # leaves passed to forward, plus the module's parameters. Warmup retains the
-    # original parameter tuple so every iteration can verify that the set of
-    # parameters receiving gradients is stable.
+    # These arrays are per invocation in chunk-major, microbatch, layer
+    # layout, matching the indexing formula used by both schedule loops.
     per_callable_len_user_args = [len(args) for args in flatten_sample_args]
-    per_callable_unfiltered_module_params = [
-        tuple(c.parameters()) if isinstance(c, torch.nn.Module) else ()
-        for c in callables
-    ]
+    per_callable_invocation_callables: list[_ModuleOrCallable] = []
+    per_callable_unfiltered_module_params = []
+    for m_chunk in range(num_model_chunks):
+        for _ in range(num_microbatches):
+            for l_no in range(canonical_num_layers_per_chunk[m_chunk]):
+                callable_idx = _prefix_num_layers[m_chunk] + l_no
+                invocation_callable = callables[callable_idx]
+                per_callable_invocation_callables.append(invocation_callable)
+                per_callable_unfiltered_module_params.append(
+                    tuple(invocation_callable.parameters())
+                    if isinstance(invocation_callable, torch.nn.Module)
+                    else ()
+                )
     per_callable_module_params = list(per_callable_unfiltered_module_params)
     per_callable_static_input_surfaces = [
         flatten_sample_args[i] + per_callable_module_params[i]
-        for i in range(len(callables))
+        for i in range(len(_sample_args))
     ]
     per_callable_warmup_param_sets: list[
         tuple[torch.nn.Parameter, ...] | None
-    ] = [None] * len(callables)
+    ] = [None] * len(_sample_args)
 
     def _partition_harvested_grads(
         func_idx: int,
@@ -316,8 +448,8 @@ def _make_graphed_callables(
                 f"during warmup iteration {warmup_iter}."
             )
 
-    fwd_graphs = [torch.cuda.CUDAGraph() for _ in range(len(callables))]
-    bwd_graphs = [torch.cuda.CUDAGraph() for _ in range(len(callables))]
+    fwd_graphs = [torch.cuda.CUDAGraph() for _ in _sample_args]
+    bwd_graphs = [torch.cuda.CUDAGraph() for _ in _sample_args]
 
     def _run_warmup_forward(
         func_idx: int,
@@ -388,16 +520,10 @@ def _make_graphed_callables(
 
     mempool = graph_pool_handle() if pool is None else pool
 
-    # Canonical ordered backbone. A torch-style call is represented as one
-    # model chunk, one microbatch, and a forward-then-backward chunk schedule.
-    # Every warmup iteration and graph capture traverses this same schedule;
-    # there is deliberately no internal legacy no-order implementation.
-    order_was_none = True
-    num_model_chunks = 1
-    num_microbatches = 1
-    _num_layers_per_chunk = [len(callables)]
-    _prefix_num_layers = [0, len(callables)]
-    _order = [1, -1]
+    # A torch-style call and a real pipeline schedule now enter the same
+    # ordered backbone. There is deliberately no legacy no-order path.
+    _order = canonical_order
+    _num_layers_per_chunk = canonical_num_layers_per_chunk
 
     # Warmup
     # Hopefully prevents cudnn benchmarking and other lazy-initialization CUDA
@@ -728,7 +854,7 @@ def _make_graphed_callables(
 
     # Put together the final graphed callables
     ret: list[_ModuleOrCallable] = []
-    for i, func in enumerate(callables):
+    for i, func in enumerate(per_callable_invocation_callables):
         graphed = make_graphed_autograd_function(
             fwd_graphs[i],
             bwd_graphs[i],
@@ -788,6 +914,8 @@ def make_graphed_callables(
     pool: _POOL_HANDLE | None = None,
     *,
     sample_kwargs: dict[str, object] | None = None,
+    _order: list[int] | None = None,
+    _num_layers_per_chunk: int | list[int] | None = None,
     retain_graph_in_backward: bool = False,
     extra_generators: Sequence[torch.Generator] | None = None,
     pre_warmup_hook: Callable[[], None] | None = None,
@@ -805,6 +933,8 @@ def make_graphed_callables(
     pool: _POOL_HANDLE | None = None,
     *,
     sample_kwargs: tuple[dict[str, object], ...] | None = None,
+    _order: list[int] | None = None,
+    _num_layers_per_chunk: int | list[int] | None = None,
     retain_graph_in_backward: bool = False,
     extra_generators: Sequence[torch.Generator] | None = None,
     pre_warmup_hook: Callable[[], None] | None = None,
@@ -821,6 +951,8 @@ def make_graphed_callables(
     pool: _POOL_HANDLE | None = None,
     *,
     sample_kwargs: dict[str, object] | tuple[dict[str, object], ...] | None = None,
+    _order: list[int] | None = None,
+    _num_layers_per_chunk: int | list[int] | None = None,
     retain_graph_in_backward: bool = False,
     extra_generators: Sequence[torch.Generator] | None = None,
     pre_warmup_hook: Callable[[], None] | None = None,
@@ -868,6 +1000,15 @@ def make_graphed_callables(
             the same positional and sampled-keyword pytree structures; top-level
             keyword order is irrelevant. Additional replay keywords are ignored
             only when at least one keyword was sampled. Default: ``None``.
+        _order (list of int, optional): Ordered model-chunk schedule. Positive
+            entries run a chunk forward and negative entries run its backward.
+            With an explicit schedule, ``sample_args`` and ``sample_kwargs`` use
+            chunk-major, then microbatch, then layer layout. Returned callables
+            follow that invocation layout and module ``forward`` methods are not
+            replaced. Default: ``None`` (one synthetic chunk and microbatch).
+        _num_layers_per_chunk (int or list of int, optional): Number of callable
+            layers in each model chunk. One integer applies to every chunk; when
+            omitted, equal chunk sizes are derived from invocation samples.
         retain_graph_in_backward (bool): Preserve the capture-time autograd
             graph after backward capture for later capture-time consumers.
             This does not enable higher-order differentiation through replayed
@@ -949,6 +1090,8 @@ def make_graphed_callables(
             allow_unused_input=allow_unused_input,
             pool=pool,
             sample_kwargs=sample_kwargs,
+            _order=_order,
+            _num_layers_per_chunk=_num_layers_per_chunk,
             retain_graph_in_backward=retain_graph_in_backward,
             _rng_guard=rng_guard,
             pre_warmup_hook=pre_warmup_hook,

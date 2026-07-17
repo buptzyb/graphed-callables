@@ -16,17 +16,18 @@ def test_sample_args_count_must_match_callables_before_cuda():
         make_graphed_callables(modules, sample_args)
 
 
-def test_explicit_schedule_is_not_public_until_c12():
-    assert "_order" not in inspect.signature(make_graphed_callables).parameters
-    assert "_num_layers_per_chunk" not in inspect.signature(
-        make_graphed_callables
-    ).parameters
+def test_explicit_schedule_is_public_at_c12():
+    parameters = inspect.signature(make_graphed_callables).parameters
+    assert parameters["_order"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameters["_order"].default is None
+    assert parameters["_num_layers_per_chunk"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameters["_num_layers_per_chunk"].default is None
 
 
 def test_internal_source_has_one_order_loop_per_phase_and_no_no_order_branch():
     source = inspect.getsource(_make_graphed_callables)
     assert source.count("for c_id in _order:") == 2
-    assert "_order is None" not in source
+    assert "if _order is None:" not in source
     assert "for warmup_iter in range(num_warmup_iters):" in source
     assert source.index("for warmup_iter in range(num_warmup_iters):") < source.index(
         "for c_id in _order:"

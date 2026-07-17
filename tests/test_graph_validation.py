@@ -27,6 +27,8 @@ def test_first_five_signature_parameters_match_torch_native():
     ]
     assert [parameter.name for parameter in list(ours.parameters.values())[5:]] == [
         "sample_kwargs",
+        "_order",
+        "_num_layers_per_chunk",
         "retain_graph_in_backward",
         "extra_generators",
         "pre_warmup_hook",

@@ -10,7 +10,7 @@ This repository maintains baseline-specific stacked branches:
 - `torch2.13/core+te2.19` adds optional TransformerEngine integration on top of
   the exact `core` tip.
 
-## Implemented through C11
+## Implemented through C12
 
 - Complete reference-only snapshots of PyTorch v2.13.0 and the
   TransformerEngine 2.19 graph oracle at PR #3427 head `a3f1d527`, based on
@@ -57,11 +57,15 @@ This repository maintains baseline-specific stacked branches:
   `input.grad`, enabling reentrant and non-reentrant activation recomputation.
   Output pytrees may contain `None` leaves; unused module parameters are filtered
   after the first warmup and the gradient-bearing set must remain stable.
+- Real `_order` schedules expose TE-style multi-chunk and multi-microbatch
+  capture. Invocation samples and returned wrappers use chunk-major, then
+  microbatch, then layer layout; warmup and capture advance identical per-chunk
+  indices. Explicit schedules leave the original module `forward` methods
+  unchanged.
 - Differential CUDA output/gradient/error tests against the native helper. C2
   retains the inherited cyclic-GC capture hazard as explicit baseline evidence.
 
-Real multi-chunk and multi-microbatch schedules are not public until C12;
-optional TE integration is not present at this layer.
+Optional TE integration is not present at this layer.
 
 ## Development
 
