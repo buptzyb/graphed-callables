@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import math
 import typing
 from collections.abc import Callable, Sequence
 from typing import overload, TYPE_CHECKING, TypeAlias, Union
@@ -111,7 +112,7 @@ def _make_graphed_callables(
     allow_unused_input: bool = False,
     pool: _POOL_HANDLE | None = None,
     sample_kwargs: dict[str, object] | tuple[dict[str, object], ...] | None = None,
-    _order: list[int] | None = None,
+    _order: list[int | float] | None = None,
     _num_layers_per_chunk: int | list[int] | None = None,
     retain_graph_in_backward: bool = False,
     _reuse_graph_input_output_buffers: bool = False,
@@ -151,6 +152,8 @@ def _make_graphed_callables(
     # call becomes one chunk and one microbatch; explicit schedules use the
     # same warmup and capture loops with chunk-major invocation samples.
     order_was_none = _order is None
+    delay_wgrad_compute = False
+    canonical_order: list[int | float]
     if order_was_none:
         if len(_sample_args) != len(callables):
             raise ValueError(
@@ -167,37 +170,73 @@ def _make_graphed_callables(
                 "_order requires a tuple of callables with per-invocation sample_args."
             )
         if not isinstance(_order, list):
-            raise TypeError("_order must be a list of non-zero integers.")
+            raise TypeError("_order must be a list of non-zero numbers.")
         if not _order:
             raise ValueError("_order must not be empty.")
         if not all(
-            isinstance(chunk_id, int) and not isinstance(chunk_id, bool)
+            isinstance(chunk_id, (int, float))
+            and not isinstance(chunk_id, bool)
+            and (
+                isinstance(chunk_id, int) or math.isfinite(chunk_id)
+            )
             for chunk_id in _order
         ):
-            raise ValueError("_order must contain only non-zero integers.")
+            raise ValueError("_order must contain only finite, non-zero numbers.")
         if any(chunk_id == 0 for chunk_id in _order):
             raise ValueError("_order entries must be non-zero.")
 
-        positive_chunk_ids = [chunk_id for chunk_id in _order if chunk_id > 0]
+        schedule_without_wgrad: list[int] = []
+        canonical_order = []
+        for chunk_id in _order:
+            if isinstance(chunk_id, int) or chunk_id.is_integer():
+                integer_chunk_id = int(chunk_id)
+                schedule_without_wgrad.append(integer_chunk_id)
+                canonical_order.append(integer_chunk_id)
+                continue
+            if chunk_id > 0 or math.ceil(chunk_id) - chunk_id != 0.5:
+                raise ValueError(
+                    "Fractional _order entries must be negative wgrad "
+                    f"half-steps (chunk_id - 0.5), got {chunk_id}."
+                )
+            delay_wgrad_compute = True
+            canonical_order.append(float(chunk_id))
+
+        if delay_wgrad_compute and not is_training:
+            raise RuntimeError("Only training mode supports backward_dw half-steps.")
+
+        positive_chunk_ids = [
+            chunk_id for chunk_id in schedule_without_wgrad if chunk_id > 0
+        ]
         if not positive_chunk_ids:
             raise ValueError("_order must contain at least one forward chunk id.")
         num_model_chunks = max(positive_chunk_ids)
-        if any(abs(chunk_id) > num_model_chunks for chunk_id in _order):
+        if any(
+            abs(chunk_id) > num_model_chunks
+            for chunk_id in schedule_without_wgrad
+        ) or any(
+            abs(math.ceil(chunk_id)) > num_model_chunks
+            for chunk_id in canonical_order
+            if isinstance(chunk_id, float) and not chunk_id.is_integer()
+        ):
             raise ValueError(
-                f"Invalid _order {_order}: chunk ids must be within "
+                f"Invalid _order {canonical_order}: chunk ids must be within "
                 f"[-{num_model_chunks}, {num_model_chunks}]."
             )
-        num_microbatches = len(_order) // num_model_chunks // 2
+        num_microbatches = len(schedule_without_wgrad) // num_model_chunks // 2
         expected_order_length = num_model_chunks * num_microbatches * 2
-        if num_microbatches == 0 or expected_order_length != len(_order):
+        if (
+            num_microbatches == 0
+            or expected_order_length != len(schedule_without_wgrad)
+        ):
             raise ValueError(
                 "Invalid _order: expected num_model_chunks "
                 f"({num_model_chunks}) * num_microbatches ({num_microbatches}) "
-                f"* 2 == len(_order) ({len(_order)})."
+                "* 2 == len(_order without wgrad half-steps) "
+                f"({len(schedule_without_wgrad)})."
             )
         for chunk_id in range(1, num_model_chunks + 1):
-            forward_count = _order.count(chunk_id)
-            backward_count = _order.count(-chunk_id)
+            forward_count = schedule_without_wgrad.count(chunk_id)
+            backward_count = schedule_without_wgrad.count(-chunk_id)
             if (
                 forward_count != num_microbatches
                 or backward_count != num_microbatches
@@ -208,6 +247,11 @@ def _make_graphed_callables(
                     f"backward ({backward_count})."
                 )
 
+        if delay_wgrad_compute and _num_layers_per_chunk is None:
+            raise ValueError(
+                "_num_layers_per_chunk must be provided when _order contains "
+                "wgrad half-steps."
+            )
         if _num_layers_per_chunk is None:
             invocation_groups = num_model_chunks * num_microbatches
             if (
@@ -252,6 +296,14 @@ def _make_graphed_callables(
                 )
             canonical_num_layers_per_chunk = list(_num_layers_per_chunk)
 
+        if delay_wgrad_compute and any(
+            num_layers != 1 for num_layers in canonical_num_layers_per_chunk
+        ):
+            raise ValueError(
+                "Each model chunk must have exactly one layer when _order "
+                "contains wgrad half-steps."
+            )
+
         total_num_layers = sum(canonical_num_layers_per_chunk)
         if len(callables) != total_num_layers:
             raise ValueError(
@@ -264,7 +316,6 @@ def _make_graphed_callables(
                 f"Expected {expected_sample_args} sample_args for _order, "
                 f"but got {len(_sample_args)}."
             )
-        canonical_order = list(_order)
 
     _prefix_num_layers = [0]
     for num_layers in canonical_num_layers_per_chunk:
@@ -335,7 +386,7 @@ def _make_graphed_callables(
         consumed_sample_queues: dict[tuple[object, ...], list[int]] = {}
         forward_indices = [0] * num_model_chunks
         for chunk_id in canonical_order:
-            model_chunk = abs(chunk_id) - 1
+            model_chunk = abs(math.ceil(chunk_id)) - 1
             if chunk_id > 0:
                 sample_start_idx = (
                     _prefix_num_layers[model_chunk] * num_microbatches
@@ -362,6 +413,10 @@ def _make_graphed_callables(
                             reuse_idx
                         ]
                 forward_indices[model_chunk] += 1
+            elif not float(chunk_id).is_integer():
+                # A delayed-wgrad half-step consumes no forward input surface
+                # and therefore does not alter TE's reuse queues.
+                continue
             else:
                 chunk_queue = forward_sample_queues.get(model_chunk, [])
                 num_consumed = min(
@@ -527,6 +582,50 @@ def _make_graphed_callables(
 
     fwd_graphs = [torch.cuda.CUDAGraph() for _ in _sample_args]
     bwd_graphs = [torch.cuda.CUDAGraph() for _ in _sample_args]
+    bwd_dw_graphs = [torch.cuda.CUDAGraph() for _ in _sample_args]
+
+    # TE #1948/#1951, kept import-free: forward-time discovery records only
+    # modules exposing the delayed-weight-gradient protocol. Fused containers
+    # execute BasicOperations without their Module.__call__, so initialized
+    # `_module_groups[*]._basic_ops` are traversed from container hooks.
+    visited_dw_modules: dict[int, set[typing.Any]] = {}
+    need_bwd_dw_graph: dict[int, bool] = {}
+
+    def _dw_protocol_modules(module: torch.nn.Module) -> tuple[typing.Any, ...]:
+        modules: list[typing.Any] = []
+        if hasattr(module, "need_backward_dw") and hasattr(module, "backward_dw"):
+            modules.append(module)
+        module_groups = getattr(module, "_module_groups", None)
+        if module_groups is not None:
+            for module_group in module_groups:
+                for basic_op in getattr(module_group, "_basic_ops", ()):
+                    if hasattr(basic_op, "need_backward_dw") and hasattr(
+                        basic_op, "backward_dw"
+                    ):
+                        modules.append(basic_op)
+        return tuple(modules)
+
+    # Official TE performs protocol discovery and eager wgrad warmup only
+    # during warmup. Diagnose the unsupported zero-warmup combination instead
+    # of failing later through an uninitialized per-invocation mapping.
+    if num_warmup_iters <= 0:
+        if delay_wgrad_compute:
+            raise RuntimeError(
+                "backward_dw half-step schedules require num_warmup_iters >= 1 "
+                "for protocol discovery and wgrad warmup."
+            )
+        for func in callables:
+            if not isinstance(func, torch.nn.Module):
+                continue
+            if any(
+                _dw_protocol_modules(module) or hasattr(module, "_module_groups")
+                for module in func.modules()
+            ):
+                raise RuntimeError(
+                    "backward_dw protocol modules and fused containers require "
+                    "num_warmup_iters >= 1 for protocol discovery and wgrad "
+                    "warmup."
+                )
 
     def _returned_param_grad_clone_slots(
         static_grad_inputs: tuple[Tensor | None, ...],
@@ -557,13 +656,41 @@ def _make_graphed_callables(
         callable_idx: int,
     ) -> list[Tensor | None]:
         """Run forward for one callable during warmup; return flattened outputs."""
+
+        def _discover_protocols(
+            module: torch.nn.Module,
+            _inputs: tuple[object, ...],
+            _outputs: object,
+            *,
+            invocation_idx: int = func_idx,
+        ) -> None:
+            modules = _dw_protocol_modules(module)
+            if modules:
+                visited_dw_modules.setdefault(invocation_idx, set()).update(modules)
+
         _run_capture_time_hooks(callable_idx, "forward_pre_hooks")
-        outputs = func(
-            *_sample_args[func_idx],
-            **_sample_kwargs[func_idx],
+
+        discovery_handles = (
+            [
+                module.register_forward_hook(_discover_protocols)
+                for module in func.modules()
+            ]
+            if isinstance(func, torch.nn.Module)
+            else []
         )
+        try:
+            outputs = func(
+                *_sample_args[func_idx],
+                **_sample_kwargs[func_idx],
+            )
+        finally:
+            for handle in discovery_handles:
+                handle.remove()
+
         _run_capture_time_hooks(callable_idx, "forward_hooks")
-        return torch.utils._pytree.tree_leaves(outputs)
+
+        outputs, _ = torch.utils._pytree.tree_flatten(outputs)
+        return outputs
 
     def _run_warmup_backward(
         func_idx: int,
@@ -571,8 +698,8 @@ def _make_graphed_callables(
         outputs: list[Tensor | None],
         warmup_iter: int,
         callable_idx: int,
-    ) -> None:
-        """Run backward for one callable during warmup."""
+    ) -> bool:
+        """Run dgrad backward for one callable during warmup."""
         static_input_surface = (
             flatten_sample_args[func_idx]
             + per_callable_unfiltered_module_params[func_idx]
@@ -611,11 +738,25 @@ def _make_graphed_callables(
         del grad_outputs, inputs, outputs_requiring_grad
         _run_capture_time_hooks(callable_idx, "backward_hooks")
 
+        need_backward_dw = False
+        for module in visited_dw_modules.get(func_idx, set()):
+            if module.need_backward_dw():
+                need_backward_dw = True
+                if order_was_none:
+                    # The synthetic compatibility schedule has no public
+                    # half-step, so flush eager wgrad immediately after dgrad.
+                    module.backward_dw()
+        need_bwd_dw_graph[func_idx] = (
+            need_bwd_dw_graph.get(func_idx, False) or need_backward_dw
+        )
+        return need_backward_dw
+
     registered_generators = _rng_guard.start()
     _register_extra_generators(
         registered_generators,
         fwd_graphs,
         bwd_graphs,
+        bwd_dw_graphs,
     )
 
     mempool = graph_pool_handle() if pool is None else pool
@@ -639,9 +780,12 @@ def _make_graphed_callables(
             per_fwd_outputs: dict[
                 int, list[Tensor | None]
             ] = {}  # per_callable_fwd_idx -> outstanding flattened outputs
+            pending_wgrad_invocations: list[list[int]] = [
+                [] for _ in range(num_model_chunks)
+            ]
             for c_id in _order:
                 if c_id > 0:
-                    m_chunk = c_id - 1
+                    m_chunk = int(c_id) - 1
                     for l_no in range(_num_layers_per_chunk[m_chunk]):
                         callable_idx = _prefix_num_layers[m_chunk] + l_no
                         per_callable_fwd_idx = (
@@ -661,9 +805,34 @@ def _make_graphed_callables(
                         else:
                             del outputs
                     fwd_idx[m_chunk] += 1
+                elif not float(c_id).is_integer():
+                    m_chunk = -math.ceil(c_id) - 1
+                    pending = pending_wgrad_invocations[m_chunk]
+                    if not pending:
+                        raise ValueError(
+                            f"Invalid _order: wgrad half-step {c_id} has no "
+                            "corresponding delayed-wgrad backward."
+                        )
+                    if len(pending) != 1:
+                        raise ValueError(
+                            "Invalid _order: each wgrad half-step must "
+                            "correspond to exactly one delayed-wgrad layer."
+                        )
+                    per_callable_bwd_idx = pending.pop()
+                    for module in visited_dw_modules.get(
+                        per_callable_bwd_idx, set()
+                    ):
+                        if module.need_backward_dw():
+                            module.backward_dw()
                 else:
-                    m_chunk = -c_id - 1
+                    m_chunk = -int(c_id) - 1
                     if is_training:
+                        if pending_wgrad_invocations[m_chunk]:
+                            raise ValueError(
+                                "Invalid _order: a wgrad half-step must follow each "
+                                f"backward of chunk {m_chunk + 1} before its next "
+                                "backward."
+                            )
                         for l_no in reversed(
                             range(_num_layers_per_chunk[m_chunk])
                         ):
@@ -683,13 +852,17 @@ def _make_graphed_callables(
                                 )
                             outputs = per_fwd_outputs.pop(per_callable_bwd_idx)
                             func = callables[callable_idx]
-                            _run_warmup_backward(
+                            need_backward_dw = _run_warmup_backward(
                                 per_callable_bwd_idx,
                                 func,
                                 outputs,
                                 warmup_iter,
                                 callable_idx,
                             )
+                            if need_backward_dw and not order_was_none:
+                                pending_wgrad_invocations[m_chunk].append(
+                                    per_callable_bwd_idx
+                                )
                             del outputs
                         bwd_idx[m_chunk] += 1
             if per_fwd_outputs:
@@ -697,11 +870,82 @@ def _make_graphed_callables(
                     "Warmup schedule did not run backward for forward invocation "
                     f"indices {sorted(per_fwd_outputs)}."
                 )
+            missing_wgrad_steps = {
+                model_chunk + 1: len(pending)
+                for model_chunk, pending in enumerate(pending_wgrad_invocations)
+                if pending
+            }
+            if missing_wgrad_steps:
+                raise ValueError(
+                    "Invalid _order: delayed-wgrad backward count does not "
+                    f"match wgrad half-step count: {missing_wgrad_steps}."
+                )
 
         if post_warmup_hook is not None:
             post_warmup_hook()
 
     torch.cuda.synchronize()
+
+    # TE #2376 pairs each delayed dgrad invocation with exactly one later
+    # half-step. Require each half-step before that chunk's next backward so
+    # the mapping is deterministic rather than merely count-compatible.
+    wgrad_invocation_by_schedule_pos: dict[int, int] = {}
+    if not order_was_none and is_training:
+        validation_bwd_indices = [0] * num_model_chunks
+        pending_wgrad_invocations = [[] for _ in range(num_model_chunks)]
+        for schedule_pos, chunk_id in enumerate(_order):
+            if float(chunk_id).is_integer():
+                integer_chunk_id = int(chunk_id)
+                if integer_chunk_id > 0:
+                    continue
+                model_chunk = -integer_chunk_id - 1
+                if pending_wgrad_invocations[model_chunk]:
+                    raise ValueError(
+                        "Invalid _order: a wgrad half-step must follow each "
+                        f"backward of chunk {model_chunk + 1} before its next "
+                        "backward."
+                    )
+                for layer_no in reversed(
+                    range(_num_layers_per_chunk[model_chunk])
+                ):
+                    invocation_idx = (
+                        _prefix_num_layers[model_chunk] * num_microbatches
+                    ) + (
+                        validation_bwd_indices[model_chunk]
+                        * _num_layers_per_chunk[model_chunk]
+                        + layer_no
+                    )
+                    if need_bwd_dw_graph.get(invocation_idx, False):
+                        pending_wgrad_invocations[model_chunk].append(
+                            invocation_idx
+                        )
+                validation_bwd_indices[model_chunk] += 1
+                continue
+
+            model_chunk = -math.ceil(chunk_id) - 1
+            pending = pending_wgrad_invocations[model_chunk]
+            if not pending:
+                raise ValueError(
+                    f"Invalid _order: wgrad half-step {chunk_id} has no "
+                    "corresponding delayed-wgrad backward."
+                )
+            if len(pending) != 1:
+                raise ValueError(
+                    "Invalid _order: each wgrad half-step must correspond to "
+                    "exactly one delayed-wgrad layer."
+                )
+            wgrad_invocation_by_schedule_pos[schedule_pos] = pending.pop()
+
+        missing_wgrad_steps = {
+            model_chunk + 1: len(pending)
+            for model_chunk, pending in enumerate(pending_wgrad_invocations)
+            if pending
+        }
+        if missing_wgrad_steps:
+            raise ValueError(
+                "Invalid _order: delayed-wgrad backward count does not match "
+                f"wgrad half-step count: {missing_wgrad_steps}."
+            )
 
     # All captures share a mempool. Traverse the canonical schedule once so
     # memory is allocated in the same forward/backward order used by replay.
@@ -727,9 +971,9 @@ def _make_graphed_callables(
 
     fwd_idx = [0] * num_model_chunks
     bwd_idx = [0] * num_model_chunks
-    for c_id in _order:
+    for i, c_id in enumerate(_order):
         if c_id > 0:
-            m_chunk = c_id - 1
+            m_chunk = int(c_id) - 1
             for l_no in range(_num_layers_per_chunk[m_chunk]):
                 callable_idx = _prefix_num_layers[m_chunk] + l_no
                 per_callable_fwd_idx = (
@@ -753,8 +997,17 @@ def _make_graphed_callables(
                 per_callable_output_unflatten_spec[per_callable_fwd_idx] = spec
                 del outputs, flatten_outputs
             fwd_idx[m_chunk] += 1
+        elif not float(c_id).is_integer():
+            # Capture delayed wgrad at its explicit schedule half-step, after
+            # the matching dgrad capture and before the chunk's next backward.
+            per_callable_bwd_idx = wgrad_invocation_by_schedule_pos[i]
+            bwd_dw_graph = bwd_dw_graphs[per_callable_bwd_idx]
+            with _graph_context_wrapper(bwd_dw_graph, pool=mempool):
+                for module in visited_dw_modules.get(per_callable_bwd_idx, set()):
+                    if module.need_backward_dw():
+                        module.backward_dw()
         else:
-            m_chunk = -c_id - 1
+            m_chunk = -int(c_id) - 1
             previous_per_callable_bwd_idx: int | None = None
             for l_no in reversed(range(_num_layers_per_chunk[m_chunk])):
                 callable_idx = _prefix_num_layers[m_chunk] + l_no
@@ -907,6 +1160,20 @@ def _make_graphed_callables(
                     # before the next capture step.
                     del current_static_grad_inputs
                     del static_outputs, static_grad_inputs, grad_inputs, outputs_grad
+
+                # The synthetic no-order schedule preserves TE's immediate
+                # delayed-wgrad capture inside this ordered backbone.
+                if order_was_none and need_bwd_dw_graph.get(
+                    per_callable_bwd_idx, False
+                ):
+                    with _graph_context_wrapper(
+                        bwd_dw_graphs[per_callable_bwd_idx], pool=mempool
+                    ):
+                        for module in visited_dw_modules.get(
+                            per_callable_bwd_idx, set()
+                        ):
+                            if module.need_backward_dw():
+                                module.backward_dw()
             bwd_idx[m_chunk] += 1
     # Every per_callable list now describes invocation i.
 
@@ -1101,27 +1368,54 @@ def _make_graphed_callables(
     def make_graphed_attribute_functions(
         graph_idx: int,
         release_static_state: Callable[[], None],
-    ) -> Callable[[], None]:
-        """Bind graph lifetime control to one captured invocation."""
+        ensure_not_reset: Callable[[], None],
+    ) -> tuple[Callable[[], None], Callable[[], None]]:
+        """Bind delayed-wgrad replay and lifetime control to one invocation."""
 
         # Snapshot per-callable state so returned closures do not retain the
         # outer per-callable containers.
         fwd_graph = fwd_graphs[graph_idx]
         bwd_graph = bwd_graphs[graph_idx]
+        bwd_dw_graph = bwd_dw_graphs[graph_idx]
+        need_bwd_dw = need_bwd_dw_graph.get(graph_idx, False)
+        dw_modules: set[typing.Any] | tuple[typing.Any, ...] = visited_dw_modules.get(
+            graph_idx, set()
+        )
+
+        def backward_dw() -> None:
+            """Replay this invocation's delayed weight-gradient graph."""
+            ensure_not_reset()
+            if not need_bwd_dw:
+                return
+            bwd_dw_graph.replay()
+
+            # CUDA graph replay does not rerun Python parameter-gradient
+            # accumulation/reduction hooks. TE #2614 retriggers them after
+            # wgrad replay; duck typing covers direct and fused modules.
+            for module in dw_modules:
+                trigger = getattr(
+                    module,
+                    "_trigger_wgrad_accumulation_and_reduce_hooks",
+                    None,
+                )
+                if trigger is not None and module.need_backward_dw():
+                    trigger()
 
         def reset() -> None:
             """Release this invocation's captured CUDA graphs."""
-            nonlocal fwd_graph, bwd_graph
+            nonlocal fwd_graph, bwd_graph, bwd_dw_graph, dw_modules
 
-            for graph in (fwd_graph, bwd_graph):
+            for graph in (fwd_graph, bwd_graph, bwd_dw_graph):
                 if graph is not None:
                     graph.reset()
 
             fwd_graph = None  # type: ignore[assignment]
             bwd_graph = None  # type: ignore[assignment]
+            bwd_dw_graph = None  # type: ignore[assignment]
+            dw_modules = ()
             release_static_state()
 
-        return reset
+        return backward_dw, reset
 
     # Put together the final graphed callables
     ret: list[_ModuleOrCallable] = []
@@ -1182,10 +1476,12 @@ def _make_graphed_callables(
         else:
             ret.append(graphed)
 
-        reset_func = make_graphed_attribute_functions(
+        backward_dw_func, reset_func = make_graphed_attribute_functions(
             i,
             release_static_state,
+            ensure_not_reset,
         )
+        setattr(ret[-1], "backward_dw", backward_dw_func)
         setattr(ret[-1], "reset", reset_func)
 
     if just_one_callable:
@@ -1203,7 +1499,7 @@ def make_graphed_callables(
     pool: _POOL_HANDLE | None = None,
     *,
     sample_kwargs: dict[str, object] | None = None,
-    _order: list[int] | None = None,
+    _order: list[int | float] | None = None,
     _num_layers_per_chunk: int | list[int] | None = None,
     retain_graph_in_backward: bool = False,
     _reuse_graph_input_output_buffers: bool = False,
@@ -1224,7 +1520,7 @@ def make_graphed_callables(
     pool: _POOL_HANDLE | None = None,
     *,
     sample_kwargs: tuple[dict[str, object], ...] | None = None,
-    _order: list[int] | None = None,
+    _order: list[int | float] | None = None,
     _num_layers_per_chunk: int | list[int] | None = None,
     retain_graph_in_backward: bool = False,
     _reuse_graph_input_output_buffers: bool = False,
@@ -1244,7 +1540,7 @@ def make_graphed_callables(
     pool: _POOL_HANDLE | None = None,
     *,
     sample_kwargs: dict[str, object] | tuple[dict[str, object], ...] | None = None,
-    _order: list[int] | None = None,
+    _order: list[int | float] | None = None,
     _num_layers_per_chunk: int | list[int] | None = None,
     retain_graph_in_backward: bool = False,
     _reuse_graph_input_output_buffers: bool = False,
@@ -1280,9 +1576,12 @@ def make_graphed_callables(
             If a single callable was passed, ``sample_args`` must be a single tuple of argument Tensors.
             If a tuple of callables was passed, ``sample_args`` must be tuple of tuples of argument Tensors.
         num_warmup_iters (int): The number of warmup iterations. Each iteration
-            executes the complete canonical schedule; inference mode runs only
-            its forward steps. Zero warmup iterations are supported once the caller
-            has completed any required lazy initialization. Currently,
+            executes the complete canonical schedule, including delayed-wgrad
+            half-steps; inference mode runs only its forward steps. Zero warmup
+            iterations are supported once the caller has completed any required
+            lazy initialization, except that delayed-weight-gradient protocol
+            modules and ``backward_dw`` half-step schedules require at least one
+            warmup iteration. Currently,
             DataDistributedParallel needs 11 iterations for warm up. Default: 3.
         allow_unused_input (bool): If False, specifying inputs that were not used when computing outputs
             (and therefore their grad is always zero) is an error. Defaults to False.
@@ -1295,12 +1594,17 @@ def make_graphed_callables(
             the same positional and sampled-keyword pytree structures; top-level
             keyword order is irrelevant. Additional replay keywords are ignored
             only when at least one keyword was sampled. Default: ``None``.
-        _order (list of int, optional): Ordered model-chunk schedule. Positive
-            entries run a chunk forward and negative entries run its backward.
-            With an explicit schedule, ``sample_args`` and ``sample_kwargs`` use
-            chunk-major, then microbatch, then layer layout. Returned callables
-            follow that invocation layout and module ``forward`` methods are not
-            replaced. Default: ``None`` (one synthetic chunk and microbatch).
+        _order (list of int or float, optional): Ordered model-chunk schedule.
+            Positive entries run a chunk forward and negative entries run its
+            backward. With an explicit schedule, ``sample_args`` and
+            ``sample_kwargs`` use chunk-major, then microbatch, then layer
+            layout. Returned callables follow that invocation layout and module
+            ``forward`` methods are not replaced. Delayed weight-gradient
+            graphs use a negative half-step after the corresponding backward
+            (for example, ``-1.5`` after ``-1``) and before that chunk's next
+            backward. Half-step schedules require one layer per chunk and
+            explicit ``_num_layers_per_chunk``. Default: ``None`` (one
+            synthetic chunk and microbatch).
         _num_layers_per_chunk (int or list of int, optional): Number of callable
             layers in each model chunk. One integer applies to every chunk; when
             omitted, equal chunk sizes are derived from invocation samples.
@@ -1323,12 +1627,13 @@ def make_graphed_callables(
             consume gradients before replay. Default: ``True``.
         extra_generators (sequence of torch.Generator, optional): Additional
             CUDA generators used by captured random operations. Each generator
-            is registered with every forward and backward graph. Duplicate
-            objects, including the current default CUDA generator, are handled
-            once. All generators must belong to the current capture device.
-            Their states, together with the default generator state, are
-            restored after successful or failed graph construction. Changing
-            this generator set requires a new capture. Default: ``None``.
+            is registered with every forward, backward, and delayed
+            weight-gradient graph. Duplicate objects, including the current
+            default CUDA generator, are handled once. All generators must
+            belong to the current capture device. Their states, together with
+            the default generator state, are restored after successful or
+            failed graph construction. Changing this generator set requires a
+            new capture. Default: ``None``.
         pre_warmup_hook (callable, optional): A zero-argument callback invoked
             once, immediately before the complete warmup phase. Default:
             ``None``.
@@ -1355,10 +1660,15 @@ def make_graphed_callables(
             omitted, the caller waits for the full replay stream.
 
     Returned callable methods:
-        reset(): Release this invocation's captured forward and backward CUDA
-            graphs together with captured static tensor and parameter
-            references. Reset is idempotent and terminal: subsequent forward,
-            backward, and eager-fallback entry points raise the same
+        backward_dw(): Replay this invocation's separately captured delayed
+            weight-gradient graph, then run its Python-side accumulation and
+            reduction hooks. This is a no-op when no visited module exposes
+            the import-free ``need_backward_dw()`` / ``backward_dw()`` protocol.
+        reset(): Release this invocation's captured forward, backward, and
+            delayed weight-gradient CUDA graphs together with captured static
+            tensor, parameter, and delayed-weight module references. Reset is
+            idempotent and terminal: subsequent forward, backward,
+            eager-fallback, and ``backward_dw`` entry points raise the same
             ``RuntimeError``. Plain callables and explicit-``_order`` wrappers
             can be captured again from their original callable. A module
             captured without explicit ``_order`` cannot be recaptured in place

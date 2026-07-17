@@ -413,7 +413,7 @@ def test_multi_invocation_schedule_preserves_explicit_generator_sequence(monkeyp
         _order=ORDER_2X2,
         extra_generators=(generator,),
     )
-    assert registrations == [((generator,), (4, 4))]
+    assert registrations == [((generator,), (4, 4, 4))]
     assert torch.equal(generator.get_state(), initial_state)
 
     eager_generator = torch.Generator(device="cuda")

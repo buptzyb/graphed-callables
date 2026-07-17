@@ -52,6 +52,7 @@ Both snapshots are reference-only and never imported by runtime code.
 | Commit | Adds | Source |
 |--------|------|--------|
 | B0 | Version-bounded `[te]` extra, lazy import, and fail-fast adapter in `_te.py` | Project-owned (BSD-3-Clause); compatibility target is the TE 2.19 release oracle at `869f99c` |
+| B1 | Import-free delayed weight-gradient graph capture/replay, fused-operation discovery, replay accumulation/reduction hooks, reset/reuse integration, graph-safe generator registration, and strict fractional schedule half-steps | TransformerEngine #1948 fixed commit `6273cede50f50f6e48314fddb9d22da2d16ef871`, #1951 fixed commit `e0204fbbe0ee048d8372e1f7fe17adcf6da3fdc9`, #2376 fixed commit `b3c25057405fc35d10be8109b635696e341ccf86`, and #2614 fixed commit `2894e4931cfafe767018a94bade958f046ad635d` as retained in TE `869f99c`, plus PR #3427's terminal reset contract at `a3f1d527a9fd879ba7133505814a289b3b2da9c7` (Apache-2.0). The import-free duck-typed boundary, strict one-to-one `-N.5` schedule diagnostics, deferred full-schedule half-step capture, extension of C6 generator registration to `backward_dw` graph groups, and delayed-wgrad graph/module snapshot release are project-owned extensions; synthetic `_order=None` retains TE's immediate-after-backward behavior. |
 
 ## Inherited baseline limitations
 
@@ -71,10 +72,23 @@ Both snapshots are reference-only and never imported by runtime code.
 - Weak-reference reconstruction supports TE `869f99c`'s limited dtype set and
   assumes contiguous CUDA storage.
 - With `num_warmup_iters=0`, unused module parameters cannot be discovered and
-  filtered before capture.
+  filtered before capture; callables using delayed weight gradients also
+  require at least one warmup iteration so their protocol can be discovered.
 - `cuda_graph_stream` and `cuda_graph_event` are reserved for replay control and
   cannot be sampled callable keyword arguments. Event-based cross-stream return
   synchronization requires an external CUDA event recorded inside the graph.
 - Resetting and then recapturing a module graphed without explicit `_order` is
   unsupported because its `forward` remains the retired graph wrapper.
-- The attached `reset` attribute shadows a module method with the same name.
+- Delayed weight-gradient callables require each explicit backward step to be
+  followed by its matching `-N.5` half-step before that chunk's next backward.
+  Missing, duplicate, or misplaced half-steps are rejected during the first
+  warmup iteration.
+- Delayed weight-gradient discovery follows TE's direct-module and
+  fused-basic-op protocols; unrelated callable internals are intentionally not
+  traversed.
+- Attached `backward_dw` and `reset` attributes shadow module methods with the
+  same names.
+- Buffer reuse can overwrite a shared grad-output buffer if another backward is
+  captured between a dgrad and its wgrad half-step.
+- A callable captured in training and later driven in evaluation can retain
+  delayed weight-gradient state from the training graph.

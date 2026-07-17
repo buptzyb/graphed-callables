@@ -98,7 +98,10 @@ def test_none_canonicalizes_without_cuda_and_public_docstring_owns_contract():
     assert docstring is not None
     assert docstring.index("Arguments:") < docstring.index("extra_generators")
     normalized = " ".join(docstring.split())
-    assert "registered with every forward and backward graph" in normalized
+    assert (
+        "registered with every forward, backward, and delayed weight-gradient graph"
+        in normalized
+    )
     assert "current capture device" in normalized
     assert "Changing this generator set requires a new capture" in normalized
     assert "extra_generators" not in inspect.getdoc(graph_module._make_graphed_callables)

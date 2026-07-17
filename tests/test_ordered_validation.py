@@ -26,9 +26,11 @@ def test_explicit_schedule_is_public_at_c12():
 
 def test_internal_source_has_one_order_loop_per_phase_and_no_no_order_branch():
     source = inspect.getsource(_make_graphed_callables)
-    assert source.count("for c_id in _order:") == 2
+    assert source.count("for c_id in _order:") == 1
+    assert source.count("for i, c_id in enumerate(_order):") == 1
     assert "if _order is None:" not in source
     assert "for warmup_iter in range(num_warmup_iters):" in source
-    assert source.index("for warmup_iter in range(num_warmup_iters):") < source.index(
-        "for c_id in _order:"
-    )
+    warmup_loop = source.index("for c_id in _order:")
+    capture_loop = source.index("for i, c_id in enumerate(_order):")
+    assert source.index("for warmup_iter in range(num_warmup_iters):") < warmup_loop
+    assert warmup_loop < capture_loop

@@ -35,7 +35,24 @@ def test_te_extra_is_optional_and_version_bounded():
     assert project["project"]["optional-dependencies"]["te"] == [
         "transformer-engine[pytorch]>=2.19,<2.20"
     ]
-    assert not any(name.startswith("transformer_engine") for name in sys.modules)
+    pythonpath = os.pathsep.join(
+        path for path in (str(SRC), os.environ.get("PYTHONPATH")) if path
+    )
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import graphed_callables; "
+            "assert not any(name.startswith('transformer_engine') "
+            "for name in sys.modules)",
+        ],
+        cwd=ROOT,
+        env={**os.environ, "PYTHONPATH": pythonpath},
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
 
 
 def test_top_level_import_does_not_load_adapter_or_te():

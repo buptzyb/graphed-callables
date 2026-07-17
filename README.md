@@ -10,7 +10,7 @@ This repository maintains baseline-specific stacked branches:
 - `torch2.13/core+te2.19` adds optional TransformerEngine integration on top of
   the exact `core` tip.
 
-## Implemented through B0
+## Implemented through B1
 
 - Complete reference-only snapshots of PyTorch v2.13.0 and the
   TransformerEngine 2.19 graph oracle at PR #3427 head `a3f1d527`, based on
@@ -33,8 +33,9 @@ This repository maintains baseline-specific stacked branches:
 - Graph construction preserves and restores the current CUDA default generator
   even when capture fails. Users pass custom CUDA generators explicitly with
   the keyword-only `extra_generators` option; identity-deduplicated generators
-  are registered with every forward and backward graph. The generator set is
-  fixed by capture and must be supplied again when recapturing.
+  are registered with every forward, backward, and delayed-weight-gradient
+  graph. The generator set is fixed by capture and must be supplied again when
+  recapturing.
 - Optional zero-argument `pre_warmup_hook` and `post_warmup_hook` callbacks run
   once around the complete warmup phase.
 - Per-callable `forward_pre_hooks`, `forward_hooks`, `backward_pre_hooks`, and
@@ -78,10 +79,11 @@ This repository maintains baseline-specific stacked branches:
   for a user-managed external graph event or, by default, the complete replay
   stream.
 - Every returned wrapper has an idempotent, terminal per-invocation `reset()`
-  method that releases its forward and backward CUDA graphs together with
-  captured static tensor and parameter references. Forward replay, backward
-  replay, and eager module fallback all raise the same `RuntimeError` after
-  reset. Plain callables and explicit ordered
+  method that releases its forward, backward, and, when present,
+  delayed-weight-gradient CUDA graphs together with captured static tensor,
+  parameter, and delayed-weight module references. Forward replay, backward
+  replay, eager module fallback, and `backward_dw()` all raise the same
+  `RuntimeError` after reset. Plain callables and explicit ordered
   wrappers can then be captured again from their original callable.
 - Differential CUDA output/gradient/error tests against the native helper. C2
   retains the inherited cyclic-GC capture hazard as explicit baseline evidence.
@@ -96,6 +98,18 @@ TransformerEngine is imported lazily only when a TE-specific feature requests
 it. Missing, incompatible, or broken installations fail at that boundary with
 an actionable message; all core functionality remains usable without TE. The
 project-owned `_te.py` module is the only TE import and version boundary.
+
+Delayed weight-gradient capture is import-free and discovered by protocol:
+direct modules expose `need_backward_dw`/`backward_dw`, while fused containers
+expose their basic operations. Explicit schedules execute delayed weight
+gradients only at the matching negative half-step (for example, `-2.5` after
+`-2`); the synthetic `_order=None` schedule preserves the torch-style behavior
+by running the half-step immediately after backward. Returned wrappers expose
+`backward_dw()` for replay, including accumulation/reduction hooks, and
+`reset()` releases forward, backward, and delayed-weight-gradient graphs and
+their retained state together. Buffer reuse follows the same strict half-step
+ordering and lifetime rules. Explicit graph-safe generators are registered
+with forward, backward, and delayed-weight-gradient graph groups.
 
 ## Development
 

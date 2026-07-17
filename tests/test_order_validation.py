@@ -64,7 +64,12 @@ def test_order_parameters_are_keyword_only_and_forwarded(monkeypatch):
     [
         ((1, -1), TypeError, "must be a list"),
         ([], ValueError, "must not be empty"),
-        ([True, -1], ValueError, "non-zero integers"),
+        ([True, -1], ValueError, "finite, non-zero numbers"),
+        ([float("inf"), -1], ValueError, "finite, non-zero numbers"),
+        ([float("nan"), -1], ValueError, "finite, non-zero numbers"),
+        ([10**1000, -1], ValueError, "expected num_model_chunks"),
+        ([1.5, -1], ValueError, "negative wgrad half-steps"),
+        ([1, -1.25], ValueError, "negative wgrad half-steps"),
         ([1, 0, -1], ValueError, "entries must be non-zero"),
         ([-1, -1], ValueError, "at least one forward"),
         ([1, 2, -1], ValueError, "expected num_model_chunks"),
@@ -75,6 +80,28 @@ def test_invalid_order_is_rejected_before_cuda(order, error, message):
     modules = (torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
     with pytest.raises(error, match=message):
         make_graphed_callables(modules, _linear_args(2), _order=order)
+
+
+def test_wgrad_half_step_boundaries_are_rejected_before_cuda():
+    modules = (torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+    samples = _linear_args(2)
+    order = [1, 2, -2, -2.5, -1, -1.5]
+    with pytest.raises(ValueError, match="must be provided.*half-steps"):
+        make_graphed_callables(modules, samples, _order=order)
+    with pytest.raises(ValueError, match="exactly one layer"):
+        make_graphed_callables(
+            modules,
+            samples,
+            _order=order,
+            _num_layers_per_chunk=[2, 1],
+        )
+    with pytest.raises(RuntimeError, match="training mode.*backward_dw"):
+        make_graphed_callables(
+            tuple(module.eval() for module in modules),
+            samples,
+            _order=order,
+            _num_layers_per_chunk=[1, 1],
+        )
 
 
 def test_explicit_order_requires_tuple_callables():
@@ -144,14 +171,19 @@ def test_public_docstring_owns_order_descriptions():
     doc = inspect.getdoc(make_graphed_callables)
     assert doc is not None
     assert doc.index("Arguments:") < doc.index("_order") < doc.index(".. note::")
-    assert "chunk-major, then microbatch, then layer layout" in " ".join(doc.split())
+    normalized_doc = " ".join(doc.split())
+    assert "chunk-major, then microbatch, then layer layout" in normalized_doc
+    assert "negative half-step" in normalized_doc
+    assert "backward_dw()" in doc
     internal_doc = inspect.getdoc(graph_module._make_graphed_callables)
     assert "_order" not in internal_doc
 
 
 def test_internal_source_keeps_two_explicit_schedule_loops():
     source = inspect.getsource(graph_module._make_graphed_callables)
-    assert source.count("for c_id in _order:") == 2
+    assert source.count("for c_id in _order:") == 1
+    assert source.count("for i, c_id in enumerate(_order):") == 1
+    assert "elif not float(c_id).is_integer():" in source
     assert "if _order is None:" not in source
     assert "_capture_graphed_callables" not in source
     assert "schedule_iterator" not in source
