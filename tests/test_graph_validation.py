@@ -25,6 +25,12 @@ def test_first_five_signature_parameters_match_torch_native():
     assert [(p.name, p.default, p.kind) for p in ours_parameters] == [
         (p.name, p.default, p.kind) for p in native.parameters.values()
     ]
+    assert [parameter.name for parameter in list(ours.parameters.values())[5:]] == [
+        "extra_generators",
+        "pre_warmup_hook",
+        "post_warmup_hook",
+        "capture_time_hooks",
+    ]
 
 
 def test_public_docstring_extends_the_pytorch_baseline_docstring():
@@ -33,6 +39,9 @@ def test_public_docstring_extends_the_pytorch_baseline_docstring():
     assert "Arguments:" in doc
     assert "sample_kwargs" not in doc
     assert "extra_generators" in doc
+    assert "pre_warmup_hook" in doc
+    assert "post_warmup_hook" in doc
+    assert "capture_time_hooks" in doc
     assert make_graphed_callables.__doc__ is not graph_module._make_graphed_callables.__doc__
     assert graph_module._make_graphed_callables.__doc__.startswith("Internal implementation")
 

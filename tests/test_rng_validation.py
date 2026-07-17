@@ -24,7 +24,7 @@ class _FakeGraph:
 
 def test_extra_generators_is_the_first_keyword_only_extension():
     parameters = list(inspect.signature(make_graphed_callables).parameters.values())
-    assert [parameter.name for parameter in parameters] == [
+    assert [parameter.name for parameter in parameters[:6]] == [
         "callables",
         "sample_args",
         "num_warmup_iters",

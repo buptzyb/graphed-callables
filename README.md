@@ -10,7 +10,7 @@ This repository maintains baseline-specific stacked branches:
 - `torch2.13/core+te2.19` adds optional TransformerEngine integration on top of
   the exact `core` tip.
 
-## Implemented through C6
+## Implemented through C7
 
 - Complete reference-only snapshots of PyTorch v2.13.0 and the
   TransformerEngine 2.19 graph oracle at PR #3427 head `a3f1d527`, based on
@@ -24,7 +24,7 @@ This repository maintains baseline-specific stacked branches:
   helpers report whether the public wrapper is executing capture setup.
 - Automatic cyclic GC is disabled only while CUDA graph contexts are active;
   both GC and capture-state flags are restored on every exceptional exit.
-- All calls now enter one canonical ordered backbone. A torch-style call is
+- All calls enter one canonical ordered backbone. A torch-style call is
   synthesized as one chunk and one microbatch with all forwards followed by
   reverse-order backwards.
 - Every warmup iteration traverses that complete schedule, and graph capture
@@ -35,6 +35,12 @@ This repository maintains baseline-specific stacked branches:
   the keyword-only `extra_generators` option; identity-deduplicated generators
   are registered with every forward and backward graph. The generator set is
   fixed by capture and must be supplied again when recapturing.
+- Optional zero-argument `pre_warmup_hook` and `post_warmup_hook` callbacks run
+  once around the complete warmup phase.
+- Per-callable `forward_pre_hooks`, `forward_hooks`, `backward_pre_hooks`, and
+  `backward_hooks` run around every warmup and capture schedule step. They
+  receive the original callable, must return `None`, execute outside CUDA graph
+  contexts, and are never invoked by replay.
 - Differential CUDA output/gradient/error tests against the native helper. C2
   retains the inherited cyclic-GC capture hazard as explicit baseline evidence.
 

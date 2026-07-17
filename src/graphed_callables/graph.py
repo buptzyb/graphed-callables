@@ -16,6 +16,7 @@ from typing_extensions import ParamSpec, TypeVar
 import torch
 from torch import Tensor
 
+from ._hooks import _canonicalize_capture_time_hooks, _CaptureTimeHooks
 from ._rng import (
     _canonicalize_extra_generators,
     _GeneratorStateGuard,
@@ -91,6 +92,9 @@ def _make_graphed_callables(
     allow_unused_input: bool = False,
     pool: _POOL_HANDLE | None = None,
     _rng_guard: _GeneratorStateGuard,
+    pre_warmup_hook: Callable[[], None] | None = None,
+    post_warmup_hook: Callable[[], None] | None = None,
+    capture_time_hooks: list[_CaptureTimeHooks | None] | None = None,
 ) -> _ModuleOrCallable | tuple[_ModuleOrCallable, ...]:
     """Internal implementation for :func:`make_graphed_callables`."""
     if torch.is_autocast_enabled() and torch.is_autocast_cache_enabled():
@@ -114,12 +118,32 @@ def _make_graphed_callables(
             f"but got {len(_sample_args)} sample_args for {len(callables)} callables"
         )
 
+    for hook_name, hook in (
+        ("pre_warmup_hook", pre_warmup_hook),
+        ("post_warmup_hook", post_warmup_hook),
+    ):
+        if hook is not None and not callable(hook):
+            raise TypeError(f"{hook_name} must be callable or None.")
+
+    canonical_capture_time_hooks = _canonicalize_capture_time_hooks(
+        len(callables), capture_time_hooks
+    )
+
+    def _run_capture_time_hooks(callable_idx: int, hook_name: str) -> None:
+        """Run one simplified PR #2831 hook map outside graph capture."""
+        for hook in canonical_capture_time_hooks[callable_idx][hook_name].values():
+            if hook(callables[callable_idx]) is not None:
+                raise RuntimeError(
+                    f"capture_time_hooks {hook_name} must return None."
+                )
+
     flatten_sample_args = []
 
     for c, args in zip(callables, _sample_args):
         if isinstance(c, torch.nn.Module):
             if not (
                 len(c._backward_hooks) == 0
+                and len(c._backward_pre_hooks) == 0
                 and len(c._forward_hooks) == 0
                 and len(c._forward_pre_hooks) == 0
             ):
@@ -156,6 +180,47 @@ def _make_graphed_callables(
     fwd_graphs = [torch.cuda.CUDAGraph() for _ in range(len(callables))]
     bwd_graphs = [torch.cuda.CUDAGraph() for _ in range(len(callables))]
 
+    def _run_warmup_forward(
+        func_idx: int,
+        func: _ModuleOrCallable,
+        callable_idx: int,
+    ) -> list[Tensor]:
+        """Run forward for one callable during warmup; return flattened outputs."""
+        _run_capture_time_hooks(callable_idx, "forward_pre_hooks")
+        outputs = func(*_sample_args[func_idx])
+        _run_capture_time_hooks(callable_idx, "forward_hooks")
+        return torch.utils._pytree.tree_leaves(outputs)
+
+    def _run_warmup_backward(
+        func_idx: int,
+        func: _ModuleOrCallable,
+        outputs: list[Tensor],
+        callable_idx: int,
+    ) -> None:
+        """Run backward for one callable during warmup."""
+        _run_capture_time_hooks(callable_idx, "backward_pre_hooks")
+        outputs_grad = tuple(output for output in outputs if output.requires_grad)
+        if outputs_grad:
+            static_input_surface = per_callable_static_input_surfaces[func_idx]
+            grad_inputs = torch.autograd.grad(
+                outputs=outputs_grad,
+                inputs=tuple(
+                    input_tensor
+                    for input_tensor in static_input_surface
+                    if input_tensor.requires_grad
+                ),
+                grad_outputs=tuple(
+                    torch.empty_like(output)
+                    for output in outputs
+                    if output.requires_grad
+                ),
+                only_inputs=True,
+                allow_unused=allow_unused_input,
+            )
+            del grad_inputs
+        del outputs_grad
+        _run_capture_time_hooks(callable_idx, "backward_hooks")
+
     registered_generators = _rng_guard.start()
     _register_extra_generators(
         registered_generators,
@@ -181,6 +246,9 @@ def _make_graphed_callables(
     # work from ending up in any captures.
     torch.cuda.synchronize()
     with torch.cuda.stream(torch.cuda.Stream()):
+        if pre_warmup_hook is not None:
+            pre_warmup_hook()
+
         for _ in range(num_warmup_iters):
             fwd_idx = [0] * num_model_chunks
             bwd_idx = [0] * num_model_chunks
@@ -198,16 +266,18 @@ def _make_graphed_callables(
                             fwd_idx[m_chunk] * _num_layers_per_chunk[m_chunk]
                             + l_no
                         )
-                        outputs = torch.utils._pytree.tree_leaves(
-                            callables[callable_idx](
-                                *_sample_args[per_callable_fwd_idx]
-                            )
+                        func = callables[callable_idx]
+                        outputs = _run_warmup_forward(
+                            per_callable_fwd_idx,
+                            func,
+                            callable_idx,
                         )
                         per_fwd_outputs[per_callable_fwd_idx] = outputs
                     fwd_idx[m_chunk] += 1
                 else:
                     m_chunk = -c_id - 1
                     for l_no in reversed(range(_num_layers_per_chunk[m_chunk])):
+                        callable_idx = _prefix_num_layers[m_chunk] + l_no
                         per_callable_bwd_idx = (
                             _prefix_num_layers[m_chunk] * num_microbatches
                         ) + (
@@ -220,34 +290,23 @@ def _make_graphed_callables(
                                 f"forward invocation at index {per_callable_bwd_idx}."
                             )
                         outputs = per_fwd_outputs.pop(per_callable_bwd_idx)
-                        outputs_grad = tuple(o for o in outputs if o.requires_grad)
-                        if outputs_grad:
-                            static_input_surface = per_callable_static_input_surfaces[
-                                per_callable_bwd_idx
-                            ]
-                            grad_inputs = torch.autograd.grad(
-                                outputs=outputs_grad,
-                                inputs=tuple(
-                                    i
-                                    for i in static_input_surface
-                                    if i.requires_grad
-                                ),
-                                grad_outputs=tuple(
-                                    torch.empty_like(o)
-                                    for o in outputs
-                                    if o.requires_grad
-                                ),
-                                only_inputs=True,
-                                allow_unused=allow_unused_input,
-                            )
-                            del grad_inputs
-                        del outputs, outputs_grad
+                        func = callables[callable_idx]
+                        _run_warmup_backward(
+                            per_callable_bwd_idx,
+                            func,
+                            outputs,
+                            callable_idx,
+                        )
+                        del outputs
                     bwd_idx[m_chunk] += 1
             if per_fwd_outputs:
                 raise RuntimeError(
                     "Warmup schedule did not run backward for forward invocation "
                     f"indices {sorted(per_fwd_outputs)}."
                 )
+
+        if post_warmup_hook is not None:
+            post_warmup_hook()
 
     torch.cuda.synchronize()
 
@@ -281,8 +340,10 @@ def _make_graphed_callables(
                 func = callables[callable_idx]
                 args = _sample_args[per_callable_fwd_idx]
                 fwd_graph = fwd_graphs[per_callable_fwd_idx]
+                _run_capture_time_hooks(callable_idx, "forward_pre_hooks")
                 with _graph_context_wrapper(fwd_graph, pool=mempool):
                     outputs = func(*args)
+                _run_capture_time_hooks(callable_idx, "forward_hooks")
 
                 flatten_outputs, spec = torch.utils._pytree.tree_flatten(outputs)
                 per_callable_static_outputs[per_callable_fwd_idx] = tuple(
@@ -293,6 +354,7 @@ def _make_graphed_callables(
         else:
             m_chunk = -c_id - 1
             for l_no in reversed(range(_num_layers_per_chunk[m_chunk])):
+                callable_idx = _prefix_num_layers[m_chunk] + l_no
                 per_callable_bwd_idx = (
                     _prefix_num_layers[m_chunk] * num_microbatches
                 ) + (
@@ -314,6 +376,7 @@ def _make_graphed_callables(
                 )
                 outputs_grad = tuple(o for o in static_outputs if o.requires_grad)
                 grad_inputs = None
+                _run_capture_time_hooks(callable_idx, "backward_pre_hooks")
                 if outputs_grad:
                     with _graph_context_wrapper(bwd_graph, pool=mempool):
                         grad_inputs = torch.autograd.grad(
@@ -327,6 +390,7 @@ def _make_graphed_callables(
                             only_inputs=True,
                             allow_unused=allow_unused_input,
                         )
+                _run_capture_time_hooks(callable_idx, "backward_hooks")
 
                 static_grad_inputs = []
                 grad_idx = 0
@@ -468,6 +532,9 @@ def make_graphed_callables(
     pool: _POOL_HANDLE | None = None,
     *,
     extra_generators: Sequence[torch.Generator] | None = None,
+    pre_warmup_hook: Callable[[], None] | None = None,
+    post_warmup_hook: Callable[[], None] | None = None,
+    capture_time_hooks: list[_CaptureTimeHooks | None] | None = None,
 ) -> _ModuleOrCallable: ...
 
 
@@ -480,6 +547,9 @@ def make_graphed_callables(
     pool: _POOL_HANDLE | None = None,
     *,
     extra_generators: Sequence[torch.Generator] | None = None,
+    pre_warmup_hook: Callable[[], None] | None = None,
+    post_warmup_hook: Callable[[], None] | None = None,
+    capture_time_hooks: list[_CaptureTimeHooks | None] | None = None,
 ) -> tuple[_ModuleOrCallable, ...]: ...
 
 
@@ -491,6 +561,9 @@ def make_graphed_callables(
     pool: _POOL_HANDLE | None = None,
     *,
     extra_generators: Sequence[torch.Generator] | None = None,
+    pre_warmup_hook: Callable[[], None] | None = None,
+    post_warmup_hook: Callable[[], None] | None = None,
+    capture_time_hooks: list[_CaptureTimeHooks | None] | None = None,
 ) -> _ModuleOrCallable | tuple[_ModuleOrCallable, ...]:
     r"""Accept callables (functions or :class:`nn.Module<torch.nn.Module>`\ s) and returns graphed versions.
 
@@ -533,6 +606,18 @@ def make_graphed_callables(
             Their states, together with the default generator state, are
             restored after successful or failed graph construction. Changing
             this generator set requires a new capture. Default: ``None``.
+        pre_warmup_hook (callable, optional): A zero-argument callback invoked
+            once, immediately before the complete warmup phase. Default:
+            ``None``.
+        post_warmup_hook (callable, optional): A zero-argument callback invoked
+            once, immediately after the complete warmup phase. Default:
+            ``None``.
+        capture_time_hooks (list of dicts, optional): One hook dictionary per
+            callable. Supported keys are ``forward_pre_hooks``,
+            ``forward_hooks``, ``backward_pre_hooks``, and ``backward_hooks``;
+            each value is a mapping of hook identifiers to callbacks. Each
+            callback receives the original callable, runs outside CUDA graph
+            context, and must return ``None``. Default: ``None``.
 
     .. note::
         The ``requires_grad`` state of each Tensor in ``sample_args`` must match the state
@@ -579,6 +664,9 @@ def make_graphed_callables(
             allow_unused_input=allow_unused_input,
             pool=pool,
             _rng_guard=rng_guard,
+            pre_warmup_hook=pre_warmup_hook,
+            post_warmup_hook=post_warmup_hook,
+            capture_time_hooks=capture_time_hooks,
         )
     finally:
         try:
