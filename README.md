@@ -10,7 +10,7 @@ This repository maintains baseline-specific stacked branches:
 - `torch2.13/core+te2.19` adds optional TransformerEngine integration on top of
   the exact `core` tip.
 
-## Implemented through C7
+## Implemented through C8
 
 - Complete reference-only snapshots of PyTorch v2.13.0 and the
   TransformerEngine 2.19 graph oracle at PR #3427 head `a3f1d527`, based on
@@ -41,6 +41,12 @@ This repository maintains baseline-specific stacked branches:
   `backward_hooks` run around every warmup and capture schedule step. They
   receive the original callable, must return `None`, execute outside CUDA graph
   contexts, and are never invoked by replay.
+- Module tuples must be uniformly training or uniformly evaluation mode.
+  All-eval tuples capture forward graphs only and release each warmup output
+  immediately; plain Python callables retain the PyTorch behavior and count as
+  training callables.
+- `num_warmup_iters=0` is supported when callers have already completed any
+  required lazy initialization outside this helper.
 - Differential CUDA output/gradient/error tests against the native helper. C2
   retains the inherited cyclic-GC capture hazard as explicit baseline evidence.
 

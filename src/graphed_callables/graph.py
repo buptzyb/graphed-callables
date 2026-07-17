@@ -112,6 +112,16 @@ def _make_graphed_callables(
     else:
         _sample_args = typing.cast(tuple[tuple[Tensor, ...], ...], sample_args)
 
+    # Preserve PyTorch's plain-callable contract while adopting TE's
+    # all-training or all-inference module boundary.
+    per_callable_training = [getattr(c, "training", True) for c in callables]
+    is_training = all(per_callable_training)
+    if not is_training and any(per_callable_training):
+        raise RuntimeError(
+            "make_graphed_callables only supports callables that are all in "
+            "training or all in inference mode."
+        )
+
     if len(_sample_args) != len(callables):
         raise ValueError(
             "Expected sample_args to have the same length as callables, "
@@ -272,33 +282,41 @@ def _make_graphed_callables(
                             func,
                             callable_idx,
                         )
-                        per_fwd_outputs[per_callable_fwd_idx] = outputs
+                        if is_training:
+                            per_fwd_outputs[per_callable_fwd_idx] = outputs
+                        else:
+                            del outputs
                     fwd_idx[m_chunk] += 1
                 else:
                     m_chunk = -c_id - 1
-                    for l_no in reversed(range(_num_layers_per_chunk[m_chunk])):
-                        callable_idx = _prefix_num_layers[m_chunk] + l_no
-                        per_callable_bwd_idx = (
-                            _prefix_num_layers[m_chunk] * num_microbatches
-                        ) + (
-                            bwd_idx[m_chunk] * _num_layers_per_chunk[m_chunk]
-                            + l_no
-                        )
-                        if per_callable_bwd_idx not in per_fwd_outputs:
-                            raise RuntimeError(
-                                "Warmup schedule reached backward before its "
-                                f"forward invocation at index {per_callable_bwd_idx}."
+                    if is_training:
+                        for l_no in reversed(
+                            range(_num_layers_per_chunk[m_chunk])
+                        ):
+                            callable_idx = _prefix_num_layers[m_chunk] + l_no
+                            per_callable_bwd_idx = (
+                                _prefix_num_layers[m_chunk] * num_microbatches
+                            ) + (
+                                bwd_idx[m_chunk]
+                                * _num_layers_per_chunk[m_chunk]
+                                + l_no
                             )
-                        outputs = per_fwd_outputs.pop(per_callable_bwd_idx)
-                        func = callables[callable_idx]
-                        _run_warmup_backward(
-                            per_callable_bwd_idx,
-                            func,
-                            outputs,
-                            callable_idx,
-                        )
-                        del outputs
-                    bwd_idx[m_chunk] += 1
+                            if per_callable_bwd_idx not in per_fwd_outputs:
+                                raise RuntimeError(
+                                    "Warmup schedule reached backward before its "
+                                    "forward invocation at index "
+                                    f"{per_callable_bwd_idx}."
+                                )
+                            outputs = per_fwd_outputs.pop(per_callable_bwd_idx)
+                            func = callables[callable_idx]
+                            _run_warmup_backward(
+                                per_callable_bwd_idx,
+                                func,
+                                outputs,
+                                callable_idx,
+                            )
+                            del outputs
+                        bwd_idx[m_chunk] += 1
             if per_fwd_outputs:
                 raise RuntimeError(
                     "Warmup schedule did not run backward for forward invocation "
@@ -376,26 +394,27 @@ def _make_graphed_callables(
                 )
                 outputs_grad = tuple(o for o in static_outputs if o.requires_grad)
                 grad_inputs = None
-                _run_capture_time_hooks(callable_idx, "backward_pre_hooks")
-                if outputs_grad:
-                    with _graph_context_wrapper(bwd_graph, pool=mempool):
-                        grad_inputs = torch.autograd.grad(
-                            outputs=outputs_grad,
-                            inputs=tuple(
-                                i for i in static_input_surface if i.requires_grad
-                            ),
-                            grad_outputs=tuple(
-                                o for o in static_grad_outputs if o is not None
-                            ),
-                            only_inputs=True,
-                            allow_unused=allow_unused_input,
-                        )
-                _run_capture_time_hooks(callable_idx, "backward_hooks")
+                if is_training:
+                    _run_capture_time_hooks(callable_idx, "backward_pre_hooks")
+                    if outputs_grad:
+                        with _graph_context_wrapper(bwd_graph, pool=mempool):
+                            grad_inputs = torch.autograd.grad(
+                                outputs=outputs_grad,
+                                inputs=tuple(
+                                    i for i in static_input_surface if i.requires_grad
+                                ),
+                                grad_outputs=tuple(
+                                    o for o in static_grad_outputs if o is not None
+                                ),
+                                only_inputs=True,
+                                allow_unused=allow_unused_input,
+                            )
+                    _run_capture_time_hooks(callable_idx, "backward_hooks")
 
                 static_grad_inputs = []
                 grad_idx = 0
                 for arg in static_input_surface:
-                    if arg.requires_grad and grad_inputs is not None:
+                    if is_training and arg.requires_grad and grad_inputs is not None:
                         static_grad_inputs.append(grad_inputs[grad_idx])
                         grad_idx += 1
                     else:
@@ -440,6 +459,11 @@ def _make_graphed_callables(
             @torch.autograd.function.once_differentiable
             # pyrefly: ignore [bad-override]
             def backward(ctx: object, *grads: Tensor) -> tuple[Tensor, ...]:
+                if not is_training:
+                    raise RuntimeError(
+                        "This callable was graphed in inference mode; "
+                        "its graphed backward is not supported."
+                    )
                 if len(grads) != len(static_grad_outputs):
                     raise AssertionError(
                         f"len(grads)={len(grads)} != len(static_grad_outputs)={len(static_grad_outputs)}"
@@ -591,7 +615,9 @@ def make_graphed_callables(
             If a single callable was passed, ``sample_args`` must be a single tuple of argument Tensors.
             If a tuple of callables was passed, ``sample_args`` must be tuple of tuples of argument Tensors.
         num_warmup_iters (int): The number of warmup iterations. Each iteration
-            executes the complete canonical forward/backward schedule. Currently,
+            executes the complete canonical schedule; inference mode runs only
+            its forward steps. Zero warmup iterations are supported once the caller
+            has completed any required lazy initialization. Currently,
             DataDistributedParallel needs 11 iterations for warm up. Default: 3.
         allow_unused_input (bool): If False, specifying inputs that were not used when computing outputs
             (and therefore their grad is always zero) is an error. Defaults to False.
@@ -622,6 +648,11 @@ def make_graphed_callables(
     .. note::
         The ``requires_grad`` state of each Tensor in ``sample_args`` must match the state
         that's expected for the corresponding real input in the training loop.
+
+    .. note::
+        Module callables must all have the same training state. If all are in
+        evaluation mode, only forward graphs are captured. Plain Python
+        callables count as training callables.
 
     .. warning::
         This API is in beta and may change in future releases.
