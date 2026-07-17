@@ -30,6 +30,7 @@ def test_first_five_signature_parameters_match_torch_native():
         "_order",
         "_num_layers_per_chunk",
         "retain_graph_in_backward",
+        "_reuse_graph_input_output_buffers",
         "clone_param_grads_on_return",
         "extra_generators",
         "pre_warmup_hook",
@@ -45,6 +46,7 @@ def test_public_docstring_extends_the_pytorch_baseline_docstring():
     assert "sample_kwargs" in doc
     assert "retain_graph_in_backward" in doc
     assert "extra_generators" in doc
+    assert "_reuse_graph_input_output_buffers" in doc
     assert "pre_warmup_hook" in doc
     assert "post_warmup_hook" in doc
     assert "capture_time_hooks" in doc

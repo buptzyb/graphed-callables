@@ -16,6 +16,7 @@ from typing_extensions import ParamSpec, TypeVar
 import torch
 from torch import Tensor
 
+from ._buffers import _grad_output_signature, _sample_signature, make_weak_ref
 from ._hooks import _canonicalize_capture_time_hooks, _CaptureTimeHooks
 from ._rng import (
     _canonicalize_extra_generators,
@@ -113,6 +114,7 @@ def _make_graphed_callables(
     _order: list[int] | None = None,
     _num_layers_per_chunk: int | list[int] | None = None,
     retain_graph_in_backward: bool = False,
+    _reuse_graph_input_output_buffers: bool = False,
     clone_param_grads_on_return: bool = True,
     _rng_guard: _GeneratorStateGuard,
     pre_warmup_hook: Callable[[], None] | None = None,
@@ -301,6 +303,71 @@ def _make_graphed_callables(
         )
     if not all(isinstance(key, str) for kwargs in _sample_kwargs for key in kwargs):
         raise TypeError("sample_kwargs keys must all be strings.")
+
+    # TE #1234: once a scheduled backward consumes one microbatch's
+    # inputs, a later compatible forward may reuse those static buffers.
+    if _reuse_graph_input_output_buffers:
+        if order_was_none:
+            raise ValueError(
+                "`_order` must be provided when "
+                "`_reuse_graph_input_output_buffers` is True."
+            )
+        if not is_training:
+            raise RuntimeError(
+                "`_reuse_graph_input_output_buffers` is only available in "
+                "training mode."
+            )
+
+        sample_args_mut = list(_sample_args)
+        sample_kwargs_mut = list(_sample_kwargs)
+        forward_sample_queues: dict[
+            int, list[tuple[tuple[object, ...], int]]
+        ] = {}
+        consumed_sample_queues: dict[tuple[object, ...], list[int]] = {}
+        forward_indices = [0] * num_model_chunks
+        for chunk_id in canonical_order:
+            model_chunk = abs(chunk_id) - 1
+            if chunk_id > 0:
+                sample_start_idx = (
+                    _prefix_num_layers[model_chunk] * num_microbatches
+                    + forward_indices[model_chunk]
+                    * canonical_num_layers_per_chunk[model_chunk]
+                )
+                forward_sample_indices = range(
+                    sample_start_idx,
+                    sample_start_idx
+                    + canonical_num_layers_per_chunk[model_chunk],
+                )
+                chunk_queue = forward_sample_queues.setdefault(model_chunk, [])
+                for invocation_idx in forward_sample_indices:
+                    sample_key = _sample_signature(
+                        sample_args_mut[invocation_idx],
+                        sample_kwargs_mut[invocation_idx],
+                    )
+                    chunk_queue.append((sample_key, invocation_idx))
+                    consumed_queue = consumed_sample_queues.get(sample_key)
+                    if consumed_queue:
+                        reuse_idx = consumed_queue.pop(0)
+                        sample_args_mut[invocation_idx] = sample_args_mut[reuse_idx]
+                        sample_kwargs_mut[invocation_idx] = sample_kwargs_mut[
+                            reuse_idx
+                        ]
+                forward_indices[model_chunk] += 1
+            else:
+                chunk_queue = forward_sample_queues.get(model_chunk, [])
+                num_consumed = min(
+                    len(chunk_queue),
+                    canonical_num_layers_per_chunk[model_chunk],
+                )
+                for sample_key, invocation_idx in chunk_queue[:num_consumed]:
+                    consumed_sample_queues.setdefault(sample_key, []).append(
+                        invocation_idx
+                    )
+                forward_sample_queues[model_chunk] = chunk_queue[num_consumed:]
+
+        _sample_args = tuple(sample_args_mut)
+        _sample_kwargs = tuple(sample_kwargs_mut)
+
     per_callable_kwargs_keys = [list(kwargs) for kwargs in _sample_kwargs]
 
     for hook_name, hook in (
@@ -641,6 +708,13 @@ def _make_graphed_callables(
     per_callable_static_grad_inputs: list[tuple[Tensor | None, ...] | None] = [
         None
     ] * len(_sample_args)
+    per_callable_returned_param_grad_clone_slots: list[
+        tuple[bool, ...] | None
+    ] = [None] * len(_sample_args)
+    static_grad_outputs_by_signature: dict[
+        tuple[tuple[object, ...], ...], tuple[Tensor | None, ...]
+    ] = {}
+    previous_chunk_last_callable_bwd_idx: int | None = None
 
     fwd_idx = [0] * num_model_chunks
     bwd_idx = [0] * num_model_chunks
@@ -668,9 +742,11 @@ def _make_graphed_callables(
                     flatten_outputs
                 )
                 per_callable_output_unflatten_spec[per_callable_fwd_idx] = spec
+                del outputs, flatten_outputs
             fwd_idx[m_chunk] += 1
         else:
             m_chunk = -c_id - 1
+            previous_per_callable_bwd_idx: int | None = None
             for l_no in reversed(range(_num_layers_per_chunk[m_chunk])):
                 callable_idx = _prefix_num_layers[m_chunk] + l_no
                 per_callable_bwd_idx = (
@@ -688,12 +764,25 @@ def _make_graphed_callables(
                         f"invocation at index {per_callable_bwd_idx}."
                     )
                 bwd_graph = bwd_graphs[per_callable_bwd_idx]
-                static_grad_outputs = tuple(
-                    torch.empty_like(output)
-                    if output is not None and output.requires_grad
-                    else None
-                    for output in static_outputs
-                )
+                grad_output_signature = _grad_output_signature(static_outputs)
+                if (
+                    _reuse_graph_input_output_buffers
+                    and grad_output_signature in static_grad_outputs_by_signature
+                ):
+                    static_grad_outputs = static_grad_outputs_by_signature[
+                        grad_output_signature
+                    ]
+                else:
+                    static_grad_outputs = tuple(
+                        torch.empty_like(output)
+                        if output is not None and output.requires_grad
+                        else None
+                        for output in static_outputs
+                    )
+                    if _reuse_graph_input_output_buffers:
+                        static_grad_outputs_by_signature[
+                            grad_output_signature
+                        ] = static_grad_outputs
                 outputs_grad = tuple(
                     output
                     for output in static_outputs
@@ -759,6 +848,56 @@ def _make_graphed_callables(
                 per_callable_static_grad_inputs[per_callable_bwd_idx] = tuple(
                     static_grad_inputs
                 )
+                clone_slots = _returned_param_grad_clone_slots(
+                    per_callable_static_grad_inputs[per_callable_bwd_idx],
+                    per_callable_module_params[per_callable_bwd_idx],
+                )
+                per_callable_returned_param_grad_clone_slots[
+                    per_callable_bwd_idx
+                ] = clone_slots
+
+                # TE #1234 with the later lifetime fixes from PR #3427:
+                # release graph-pool ownership after each tensor's last
+                # capture-time consumer, while preserving replay addresses.
+                if _reuse_graph_input_output_buffers:
+                    per_callable_static_outputs[per_callable_bwd_idx] = make_weak_ref(
+                        per_callable_static_outputs[per_callable_bwd_idx]
+                    )
+                    current_static_grad_inputs = per_callable_static_grad_inputs[
+                        per_callable_bwd_idx
+                    ]
+                    per_callable_static_grad_inputs[per_callable_bwd_idx] = tuple(
+                        make_weak_ref(grad_input)
+                        if clone_slots[index] and grad_input is not None
+                        else grad_input
+                        for index, grad_input in enumerate(
+                            current_static_grad_inputs
+                        )
+                    )
+
+                    if previous_per_callable_bwd_idx is not None:
+                        previous_idx = previous_per_callable_bwd_idx
+                        per_callable_static_grad_inputs[previous_idx] = make_weak_ref(
+                            per_callable_static_grad_inputs[previous_idx]
+                        )
+                    previous_per_callable_bwd_idx = per_callable_bwd_idx
+
+                    if l_no == 0:
+                        if previous_chunk_last_callable_bwd_idx is not None:
+                            previous_idx = previous_chunk_last_callable_bwd_idx
+                            per_callable_static_grad_inputs[
+                                previous_idx
+                            ] = make_weak_ref(
+                                per_callable_static_grad_inputs[previous_idx]
+                            )
+                        previous_chunk_last_callable_bwd_idx = per_callable_bwd_idx
+
+                    # The per-callable containers now own all tensors that
+                    # must survive capture. Drop local strong references so
+                    # weak-refed graph buffers can return to the shared pool
+                    # before the next capture step.
+                    del current_static_grad_inputs
+                    del static_outputs, static_grad_inputs, grad_inputs, outputs_grad
             bwd_idx[m_chunk] += 1
     # Every per_callable list now describes invocation i.
 
@@ -897,7 +1036,9 @@ def _make_graphed_callables(
             per_callable_static_outputs[i],
             per_callable_static_grad_outputs[i],
             per_callable_static_grad_inputs[i],
-            _returned_param_grad_clone_slots(
+            per_callable_returned_param_grad_clone_slots[i]
+            if per_callable_returned_param_grad_clone_slots[i] is not None
+            else _returned_param_grad_clone_slots(
                 per_callable_static_grad_inputs[i], per_callable_module_params[i]
             ),
         )
@@ -949,6 +1090,7 @@ def make_graphed_callables(
     _order: list[int] | None = None,
     _num_layers_per_chunk: int | list[int] | None = None,
     retain_graph_in_backward: bool = False,
+    _reuse_graph_input_output_buffers: bool = False,
     clone_param_grads_on_return: bool = True,
     extra_generators: Sequence[torch.Generator] | None = None,
     pre_warmup_hook: Callable[[], None] | None = None,
@@ -969,6 +1111,7 @@ def make_graphed_callables(
     _order: list[int] | None = None,
     _num_layers_per_chunk: int | list[int] | None = None,
     retain_graph_in_backward: bool = False,
+    _reuse_graph_input_output_buffers: bool = False,
     clone_param_grads_on_return: bool = True,
     extra_generators: Sequence[torch.Generator] | None = None,
     pre_warmup_hook: Callable[[], None] | None = None,
@@ -988,6 +1131,7 @@ def make_graphed_callables(
     _order: list[int] | None = None,
     _num_layers_per_chunk: int | list[int] | None = None,
     retain_graph_in_backward: bool = False,
+    _reuse_graph_input_output_buffers: bool = False,
     clone_param_grads_on_return: bool = True,
     extra_generators: Sequence[torch.Generator] | None = None,
     pre_warmup_hook: Callable[[], None] | None = None,
@@ -1048,6 +1192,12 @@ def make_graphed_callables(
             graph after backward capture for later capture-time consumers.
             This does not enable higher-order differentiation through replayed
             graphed callables. Default: ``False``.
+        _reuse_graph_input_output_buffers (bool): Reuse compatible static input
+            buffers after their scheduled backward consumes them, deduplicate
+            grad-output buffers by flattened signature, and retain non-owning
+            views after graph-owned output and gradient lifetimes end. Requires
+            an explicit ``_order`` in training mode; replay must follow that
+            captured schedule. Default: ``False``.
         clone_param_grads_on_return (bool): Clone parameter gradients before
             returning them from graphed backward. This prevents ``param.grad``
             and retained hook tensors from aliasing static CUDA-graph buffers
@@ -1097,6 +1247,13 @@ def make_graphed_callables(
         ``None`` leaves.
 
     .. warning::
+        With static buffer reuse, compatible invocations intentionally alias
+        their input storage and returned output buffers remain valid only until
+        the corresponding scheduled backward permits reuse. Reuse signatures
+        follow TE and omit stride and ``requires_grad``; weak-reference
+        reconstruction assumes contiguous storage and TE's documented dtype set.
+
+    .. warning::
         Returned callables do not support higher order differentiation (e.g., double backward).
 
     .. warning::
@@ -1135,6 +1292,7 @@ def make_graphed_callables(
             _order=_order,
             _num_layers_per_chunk=_num_layers_per_chunk,
             retain_graph_in_backward=retain_graph_in_backward,
+            _reuse_graph_input_output_buffers=_reuse_graph_input_output_buffers,
             clone_param_grads_on_return=clone_param_grads_on_return,
             _rng_guard=rng_guard,
             pre_warmup_hook=pre_warmup_hook,

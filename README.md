@@ -10,7 +10,7 @@ This repository maintains baseline-specific stacked branches:
 - `torch2.13/core+te2.19` adds optional TransformerEngine integration on top of
   the exact `core` tip.
 
-## Implemented through C13
+## Implemented through C14
 
 - Complete reference-only snapshots of PyTorch v2.13.0 and the
   TransformerEngine 2.19 graph oracle at PR #3427 head `a3f1d527`, based on
@@ -65,8 +65,20 @@ This repository maintains baseline-specific stacked branches:
 - Returned parameter gradients are cloned by default so later replays cannot
   overwrite retained `.grad` or hook tensors. The public opt-out deliberately
   exposes static-buffer aliasing (TE PR #2937).
+- `_reuse_graph_input_output_buffers=True` reuses schedule-compatible static
+  inputs, deduplicates grad-output buffers, and weak-references graph-owned
+  outputs and gradients after their capture lifetimes. It requires an explicit
+  training schedule, and returned outputs must be consumed before their
+  scheduled buffers are reused. Capture-local strong references are dropped
+  after their last consumer so they cannot pin otherwise reusable graph-pool
+  storage.
 - Differential CUDA output/gradient/error tests against the native helper. C2
   retains the inherited cyclic-GC capture hazard as explicit baseline evidence.
+
+The runtime helper boundary now also includes `_buffers.py` for TE-derived
+weak-reference views and project-owned pytree-compatible buffer signatures.
+`graph.py` retains the ordered reuse/lifetime loop so its control flow remains
+directly comparable with the pinned TE oracle.
 
 Optional TE integration is not present at this layer.
 

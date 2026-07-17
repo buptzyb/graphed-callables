@@ -25,6 +25,7 @@ def test_order_parameters_are_keyword_only_and_forwarded(monkeypatch):
         "_order",
         "_num_layers_per_chunk",
         "retain_graph_in_backward",
+        "_reuse_graph_input_output_buffers",
         "clone_param_grads_on_return",
         "extra_generators",
         "pre_warmup_hook",
@@ -50,10 +51,12 @@ def test_order_parameters_are_keyword_only_and_forwarded(monkeypatch):
         ((torch.ones(1),),),
         _order=order,
         _num_layers_per_chunk=layers,
+        _reuse_graph_input_output_buffers=True,
     )
     assert result is sentinel
     assert observed["_order"] is order
     assert observed["_num_layers_per_chunk"] is layers
+    assert observed["_reuse_graph_input_output_buffers"] is True
 
 
 @pytest.mark.parametrize(

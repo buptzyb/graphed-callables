@@ -21,6 +21,7 @@ def test_sample_kwargs_is_first_keyword_only_extension():
         "_order",
         "_num_layers_per_chunk",
         "retain_graph_in_backward",
+        "_reuse_graph_input_output_buffers",
         "clone_param_grads_on_return",
         "extra_generators",
         "pre_warmup_hook",
