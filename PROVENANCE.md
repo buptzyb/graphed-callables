@@ -54,6 +54,7 @@ Both snapshots are reference-only and never imported by runtime code.
 | B0 | Version-bounded `[te]` extra, lazy import, and fail-fast adapter in `_te.py` | Project-owned (BSD-3-Clause); compatibility target is the TE 2.19 release oracle at `869f99c` |
 | B1 | Import-free delayed weight-gradient graph capture/replay, fused-operation discovery, replay accumulation/reduction hooks, reset/reuse integration, graph-safe generator registration, and strict fractional schedule half-steps | TransformerEngine #1948 fixed commit `6273cede50f50f6e48314fddb9d22da2d16ef871`, #1951 fixed commit `e0204fbbe0ee048d8372e1f7fe17adcf6da3fdc9`, #2376 fixed commit `b3c25057405fc35d10be8109b635696e341ccf86`, and #2614 fixed commit `2894e4931cfafe767018a94bade958f046ad635d` as retained in TE `869f99c`, plus PR #3427's terminal reset contract at `a3f1d527a9fd879ba7133505814a289b3b2da9c7` (Apache-2.0). The import-free duck-typed boundary, strict one-to-one `-N.5` schedule diagnostics, deferred full-schedule half-step capture, extension of C6 generator registration to `backward_dw` graph groups, and delayed-wgrad graph/module snapshot release are project-owned extensions; synthetic `_order=None` retains TE's immediate-after-backward behavior. |
 | B2 | Five current quantization controls, per-module graph-aware autocast, default recipes, cached quantized parameters, first-microbatch replay control, and backward amax updates | TransformerEngine `869f99c` `graph.py` lines 145–151, 374–376, 1035–1041, 1101, 1124–1135, and 1336–1617 plus quantization state-manager PR #3015 fixed commit `fc92624bc89b7625bf50c5a454d7d6bec9d180e8` (Apache-2.0). TE-derived option normalization maps to `_quantization.py`; lazy runtime loading and omission of deprecated aliases are project-owned boundaries. |
+| B3 | Automatic discovery and identity merge of generator-valued TE graph-safe RNG tracker states | TransformerEngine `869f99c` `graph.py` lines 477–484 and 1602–1636 plus `distributed.py` graph-safe tracker contracts (Apache-2.0). `_te_state.py` maps only TE's `get_all_rng_states()` publication into C6 `_rng.py`; core owns default/explicit state lifetime and all graph registration. Lazy already-loaded-runtime detection, tensor-form legacy-state filtering, no-object-scan behavior, and graceful tracker-API fallback are project-owned boundaries. |
 
 ## Inherited baseline limitations
 
@@ -100,3 +101,7 @@ Both snapshots are reference-only and never imported by runtime code.
   the captured modules. Capture temporarily replaces each participating module
   class's `__call__`; that replacement is process-global for the duration of
   synchronous capture and is restored before the helper returns or raises.
+- Explicit or TE tracker generators added after capture are not registered
+  with existing graphs. Reset and recapture after changing either set; each
+  graph retains only the generators active during its construction. Custom
+  generators outside TE's tracker are never discovered automatically.

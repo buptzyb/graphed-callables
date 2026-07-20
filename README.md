@@ -10,7 +10,7 @@ This repository maintains baseline-specific stacked branches:
 - `torch2.13/core+te2.19` adds optional TransformerEngine integration on top of
   the exact `core` tip.
 
-## Implemented through B2
+## Implemented through B3
 
 - Complete reference-only snapshots of PyTorch v2.13.0 and the
   TransformerEngine 2.19 graph oracle at PR #3427 head `a3f1d527`, based on
@@ -92,8 +92,10 @@ The runtime helper boundary now also includes `_buffers.py` for TE-derived
 weak-reference views and project-owned pytree-compatible buffer signatures.
 `graph.py` retains the ordered reuse/lifetime loop so its control flow remains
 directly comparable with the pinned TE oracle. `_quantization.py` owns pure
-normalization of the five current quantization options, while `_te.py` remains
-the only lazy import and version boundary.
+normalization of the five current quantization options. `_te_state.py` owns
+only TE tracker generator discovery now and expands to TE module state in B4;
+generic generator validation, state lifetime, and graph registration remain in
+the pure-torch `_rng.py`. `_te.py` is the lazy import and version boundary.
 
 The optional `[te]` extra installs `transformer-engine[pytorch]>=2.19,<2.20`.
 TransformerEngine is imported lazily only when a TE-specific feature requests
@@ -126,6 +128,19 @@ updates the cached quantized weights and later microbatches reuse them. The
 same first-module boundary performs TE's backward amax reduction/update. This
 standalone package exposes only the five current option names and carries no
 deprecated compatibility spellings from TE's older public API.
+
+When compatible TE 2.19 is already loaded by the application, or quantization
+activates the optional TE path, B3 reads generator-valued entries from TE's
+`get_all_rng_states()` tracker publication and merges them by object identity
+with the user's `extra_generators`. The C6 pure-torch guard then saves,
+registers, and restores the merged set for forward, backward, and
+delayed-weight-gradient graphs. Tensor-form legacy states are not registered.
+Runtimes without graph-safe tracker support retain the core default-and-explicit
+generator behavior, and ordinary base calls do not import TransformerEngine
+merely to discover tracker state. B3 never scans arbitrary Python objects: a
+custom generator outside the TE tracker must be passed in `extra_generators`.
+Reset and recapture after changing either the explicit or tracker generator
+set, because existing graphs retain the generators active at construction.
 
 ## Development
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib
 import re
+import sys
 from importlib import metadata
 from types import ModuleType
 
@@ -58,6 +59,19 @@ def te_available() -> bool:
     return _load_optional_te() is not None
 
 
+def compatible_te_is_loaded() -> bool:
+    """Return whether the application has already loaded compatible TE."""
+    if "transformer_engine.pytorch" not in sys.modules:
+        return False
+    try:
+        return (
+            _major_minor(metadata.version("transformer-engine"))
+            == _SUPPORTED_MAJOR_MINOR
+        )
+    except Exception:  # an unrelated or broken TE must not affect base calls
+        return False
+
+
 def te_required_error(feature: str) -> RuntimeError:
     """Build an actionable error for a requested TE-only feature."""
     _load_optional_te()
@@ -91,9 +105,23 @@ def require_te_quantization(feature: str) -> ModuleType:
         ) from error
 
 
+def require_te_rng(feature: str) -> ModuleType:
+    """Return TE 2.19's graph-safe RNG tracker runtime lazily."""
+    module = require_te(feature)
+    try:
+        return importlib.import_module(f"{module.__name__}.distributed")
+    except Exception as error:  # exact loader failure is environment-specific
+        raise RuntimeError(
+            f"{feature} requires TransformerEngine PyTorch 2.19.x "
+            f"graph-safe RNG support. Loader error: {error}"
+        ) from error
+
+
 __all__ = [
+    "compatible_te_is_loaded",
     "require_te",
     "require_te_quantization",
+    "require_te_rng",
     "te_available",
     "te_required_error",
 ]

@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import gc
 import math
+import sys
 import typing
 from collections.abc import Callable, Sequence
 from typing import overload, TYPE_CHECKING, TypeAlias, Union
@@ -22,9 +23,11 @@ from ._hooks import _canonicalize_capture_time_hooks, _CaptureTimeHooks
 from ._quantization import _canonicalize_quantization_options
 from ._rng import (
     _canonicalize_extra_generators,
+    _deduplicate_generators,
     _GeneratorStateGuard,
     _register_extra_generators,
 )
+from ._te_state import _get_te_tracker_generators
 
 if TYPE_CHECKING:
     from torch.cuda import _POOL_HANDLE
@@ -1770,6 +1773,17 @@ def make_graphed_callables(
         evaluation mode, only forward graphs are captured. Plain Python
         callables count as training callables.
 
+    .. note::
+        When compatible TE 2.19 has already been loaded by the application, or
+        quantization activates the optional TE path, generator-valued entries
+        from TE's graph-safe RNG tracker are merged by identity with
+        ``extra_generators`` and registered with forward, backward, and
+        delayed-wgrad graphs. Tensor-form legacy tracker states are ignored.
+        TE integration does not scan Python objects: a custom torch generator
+        outside the tracker must be passed through ``extra_generators``. If the
+        graph-safe tracker API is unavailable, the core default-and-explicit
+        generator path remains active without importing TE on ordinary calls.
+
     .. warning::
         This API is in beta and may change in future releases.
 
@@ -1811,10 +1825,15 @@ def make_graphed_callables(
         caching. The context manager `torch.cuda.amp.autocast()` must have `cache_enabled=False`.
     """
     canonical_extra_generators = _canonicalize_extra_generators(extra_generators)
-    rng_guard = _GeneratorStateGuard(canonical_extra_generators)
+    rng_guard: _GeneratorStateGuard | None = None
     set_capture_start()
     old_call_funcs: dict[type, Callable[..., object]] = {}
     try:
+        te_runtime_loaded = False
+        if "transformer_engine.pytorch" in sys.modules:
+            from ._te import compatible_te_is_loaded
+
+            te_runtime_loaded = compatible_te_is_loaded()
         original_callables = callables if isinstance(callables, tuple) else (callables,)
         quantization_options = _canonicalize_quantization_options(
             len(original_callables),
@@ -1867,6 +1886,27 @@ def make_graphed_callables(
 
                 module_cls.__call__ = quantized_call
 
+        if quantization_options.requested or te_runtime_loaded:
+            from ._te import require_te_rng
+
+            try:
+                rng_runtime = require_te_rng("TE graph-safe RNG capture")
+            except RuntimeError:
+                # The optional tracker API is not required for the pure-torch
+                # default and explicitly supplied generator path.
+                te_tracker_generators: tuple[torch.Generator, ...] = ()
+            else:
+                te_tracker_generators = _get_te_tracker_generators(rng_runtime)
+        else:
+            te_tracker_generators = ()
+
+        rng_guard = _GeneratorStateGuard(
+            _deduplicate_generators(
+                canonical_extra_generators,
+                te_tracker_generators,
+            )
+        )
+
         return _make_graphed_callables(
             callables,
             sample_args,
@@ -1892,6 +1932,7 @@ def make_graphed_callables(
                 module_cls.__call__ = old_call
         finally:
             try:
-                rng_guard.restore()
+                if rng_guard is not None:
+                    rng_guard.restore()
             finally:
                 set_capture_end()
