@@ -7,7 +7,7 @@ This is a standalone repository maintained as two stacked branches:
 - **`core`** is the pure-PyTorch base and never imports TransformerEngine.
 - **`te`** builds on `core` with optional TE-parity integrations.
 
-**Status:** B0-B2 TE stack on the complete C0-C14 core, with byte-pinned
+**Status:** B0-B3 TE stack on the complete C0-C14 core, with byte-pinned
 PyTorch v2.11 and TransformerEngine v2.16 references.
 See `PROVENANCE.md` for the upstream baselines and commit map.
 
@@ -80,9 +80,16 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
   control match the released helper. This unreleased package deliberately omits TE's
   already-deprecated `fp8_*` aliases; post-v2.16 #3015 state
   getters/setters are intentionally excluded.
-- Quantization support remains lazy: omitting every quantization argument takes
-  the pure-PyTorch path without importing TE. With cached quantized parameters,
+- Quantization support remains lazy: omitting every quantization argument does
+  not by itself import TE. If the application already loaded compatible TE
+  v2.16, B3 still uses its RNG tracker. With cached quantized parameters,
   replay must provide the reserved boolean `is_first_microbatch` keyword.
+- When compatible TE v2.16 is already loaded by the application, its graph-safe
+  RNG path snapshots and restores the default CUDA generator plus every active
+  named `CudaRNGStatesTracker` generator. Named generators are registered with every
+  forward, backward, and delayed-wgrad graph; runtimes without graph-safe
+  tracker APIs fall back to preserving the ordinary torch CUDA RNG state. A
+  core-only call does not import TE merely to discover tracker state.
 
 ## Source layout
 
@@ -93,12 +100,14 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
 - `_buffers.py` owns static-buffer weak-reference helpers.
 - `_te.py` is the only lazy TransformerEngine import/version boundary.
 - `_quantization.py` owns the clean TE v2.16 quantization option surface.
+- `_te_state.py` owns optional TE RNG and module-state helpers without
+  importing TE eagerly.
 
 ## Branches
 
 - **`core`** — complete pure-PyTorch C0-C14 stack.
-- **`te`** — B0-B2 are implemented here; B3-B4 add TE graph-safe RNG tracking
-  and TE/FP8 module-state preservation.
+- **`te`** — B0-B3 are implemented here; B4 adds TE/FP8 module-state
+  preservation.
 
 ## Install
 

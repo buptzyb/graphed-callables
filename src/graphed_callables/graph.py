@@ -23,6 +23,10 @@ from ._hooks import _CaptureTimeHooks, _canonicalize_capture_time_hooks
 
 from ._quantization import _canonicalize_quantization_options
 
+from ._te_state import (
+    _register_extra_generator_states,
+)
+
 if TYPE_CHECKING:
     from torch.cuda import _POOL_HANDLE
 
@@ -173,6 +177,7 @@ def _make_graphed_callables(
     capture_time_hooks: list[_CaptureTimeHooks | None] | None = None,
     cache_quantized_params: bool = False,
     _quantization: object | None = None,
+    _extra_generator_states: tuple[torch.Generator, ...] = (),
     _order: list[int | float] | None = None,
     _num_layers_per_chunk: int | list[int] | None = None,
     _reuse_graph_input_output_buffers: bool = False,
@@ -687,6 +692,12 @@ def _make_graphed_callables(
     bwd_graphs = [torch.cuda.CUDAGraph() for _ in _sample_args]
     bwd_dw_graphs = [torch.cuda.CUDAGraph() for _ in _sample_args]
     graph_callables: list[_ModuleOrCallable | None] = [None] * len(_sample_args)
+    _register_extra_generator_states(
+        fwd_graphs,
+        bwd_graphs,
+        bwd_dw_graphs,
+        _extra_generator_states,
+    )
 
     # TE #1948/#1951, kept import-free: forward-time hook discovery records
     # only modules that expose the delayed-weight-gradient protocol. Fused
@@ -1756,8 +1767,17 @@ def make_graphed_callables(
         reconstruction supports only the documented TE dtype set and contiguous storage.
 
     .. note::
-        Quantization arguments are optional TE-only controls. Omitting all of them keeps
-        this function on the pure-PyTorch path and never imports TransformerEngine.
+        Quantization arguments are optional TE-only controls. Omitting all of them does
+        not by itself import TransformerEngine. If the application has already loaded TE,
+        the following RNG integration still applies.
+
+    .. note::
+        When TE v2.16 is already loaded by the application, or quantization activates the
+        optional TE path, capture preserves the default CUDA generator and every active TE
+        graph-safe RNG tracker state. Named tracker generators are registered with the
+        forward, backward, and delayed-wgrad graphs. If graph-safe tracker APIs are
+        unavailable, capture preserves and restores the ordinary torch CUDA RNG state
+        instead. A core-only call does not import TE to discover tracker state.
     """
     original_callables = callables if isinstance(callables, tuple) else (callables,)
     quantization_options = _canonicalize_quantization_options(
@@ -1772,7 +1792,15 @@ def make_graphed_callables(
     quantization = None
     recipe = quantization_options.recipe
     old_call_funcs: dict[type, Callable[..., object]] = {}
+    rng_runtime = None
+    graph_safe_rng = False
+    rng_generators: tuple[torch.Generator, ...] = ()
+    registered_generator_states: tuple[torch.Generator, ...] = ()
+    original_rng_states: tuple[Tensor, ...] | Tensor | None = None
     try:
+        from ._te import compatible_te_is_loaded
+
+        te_runtime_loaded = compatible_te_is_loaded()
         if quantization_options.requested:
             from ._te import require_te_quantization
 
@@ -1813,6 +1841,23 @@ def make_graphed_callables(
 
                 module_cls.__call__ = quantized_call
 
+        if quantization_options.requested or te_runtime_loaded:
+            from ._te import require_te_rng
+
+            rng_runtime = require_te_rng("TE graph-safe RNG capture")
+            graph_safe_rng = rng_runtime.graph_safe_rng_available()
+            if graph_safe_rng:
+                rng_generators = (
+                    torch.cuda.default_generators[torch.cuda.current_device()],
+                    *rng_runtime.get_all_rng_states().values(),
+                )
+                registered_generator_states = rng_generators[1:]
+                original_rng_states = tuple(
+                    generator.get_state() for generator in rng_generators
+                )
+            else:
+                original_rng_states = torch.cuda.get_rng_state()
+
         return _make_graphed_callables(
             callables,
             sample_args,
@@ -1827,10 +1872,29 @@ def make_graphed_callables(
             capture_time_hooks=capture_time_hooks,
             cache_quantized_params=quantization_options.cache_quantized_params,
             _quantization=quantization,
+            _extra_generator_states=registered_generator_states,
             _order=_order,
             _num_layers_per_chunk=_num_layers_per_chunk,
             _reuse_graph_input_output_buffers=_reuse_graph_input_output_buffers,
         )
     finally:
-        for module_cls, old_call in old_call_funcs.items():
-            module_cls.__call__ = old_call
+        try:
+            if original_rng_states is not None:
+                if graph_safe_rng:
+                    if not isinstance(original_rng_states, tuple):
+                        raise AssertionError(
+                            "Graph-safe RNG capture must save one state per generator."
+                        )
+                    for generator, state in zip(
+                        rng_generators, original_rng_states
+                    ):
+                        generator.set_state(state)
+                else:
+                    if isinstance(original_rng_states, tuple):
+                        raise AssertionError(
+                            "Fallback RNG capture must save one torch CUDA state."
+                        )
+                    torch.cuda.set_rng_state(original_rng_states)
+        finally:
+            for module_cls, old_call in old_call_funcs.items():
+                module_cls.__call__ = old_call

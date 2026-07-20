@@ -106,6 +106,20 @@ def test_compatible_te_loads_lazily_and_is_cached(monkeypatch, version):
     assert imports == ["transformer_engine.pytorch"]
 
 
+def test_loaded_compatible_te_detection_does_not_import_te(monkeypatch):
+    adapter = _reset_adapter(monkeypatch)
+    monkeypatch.delitem(sys.modules, "transformer_engine.pytorch", raising=False)
+    monkeypatch.setattr(adapter.metadata, "version", lambda _distribution: "2.16.0")
+    assert adapter.compatible_te_is_loaded() is False
+
+    module = ModuleType("transformer_engine.pytorch")
+    monkeypatch.setitem(sys.modules, "transformer_engine.pytorch", module)
+    assert adapter.compatible_te_is_loaded() is True
+    monkeypatch.setattr(adapter.metadata, "version", lambda _distribution: "2.14.1")
+    assert adapter.compatible_te_is_loaded() is False
+    assert adapter._TE_CHECKED is False
+
+
 def test_compatible_version_with_broken_extension_fails_fast(monkeypatch):
     adapter = _reset_adapter(monkeypatch)
     monkeypatch.setattr(adapter.metadata, "version", lambda _distribution: "2.16.0")
@@ -134,6 +148,23 @@ def test_compatible_te_with_broken_quantization_runtime_fails_fast(monkeypatch):
     with pytest.raises(RuntimeError, match="FP8 graph capture requires.*quantization") as caught:
         adapter.require_te_quantization("FP8 graph capture")
     assert "missing quantization extension" in str(caught.value)
+    assert isinstance(caught.value.__cause__, OSError)
+
+
+def test_compatible_te_with_broken_rng_runtime_fails_fast(monkeypatch):
+    adapter = _reset_adapter(monkeypatch)
+    module = ModuleType("transformer_engine.pytorch")
+    monkeypatch.setattr(adapter.metadata, "version", lambda _distribution: "2.16.0")
+
+    def load(name):
+        if name == "transformer_engine.pytorch":
+            return module
+        raise OSError("missing RNG tracker extension")
+
+    monkeypatch.setattr(adapter.importlib, "import_module", load)
+    with pytest.raises(RuntimeError, match="TE graph capture requires.*RNG") as caught:
+        adapter.require_te_rng("TE graph capture")
+    assert "missing RNG tracker extension" in str(caught.value)
     assert isinstance(caught.value.__cause__, OSError)
 
 
