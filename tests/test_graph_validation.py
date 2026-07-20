@@ -73,6 +73,11 @@ def test_base_signature_matches_torch_native():
         ("pre_warmup_hook", None),
         ("post_warmup_hook", None),
         ("capture_time_hooks", None),
+        ("enabled", None),
+        ("calibrating", None),
+        ("recipe", None),
+        ("amax_reduction_group", None),
+        ("cache_quantized_params", None),
         ("_order", None),
         ("_num_layers_per_chunk", None),
         ("_reuse_graph_input_output_buffers", False),
@@ -335,7 +340,10 @@ def test_weak_ref_helper_validation_without_cuda():
         make_weak_ref(object())
 
 
-@pytest.mark.parametrize("reserved_key", ("cuda_graph_stream", "cuda_graph_event"))
+@pytest.mark.parametrize(
+    "reserved_key",
+    ("cuda_graph_stream", "cuda_graph_event", "is_first_microbatch"),
+)
 def test_sample_kwargs_reject_replay_control_names(reserved_key):
     module = torch.nn.Linear(4, 4)
     sample = torch.randn(2, 4, requires_grad=True)

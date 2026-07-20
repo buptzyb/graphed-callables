@@ -7,7 +7,7 @@ This is a standalone repository maintained as two stacked branches:
 - **`core`** is the pure-PyTorch base and never imports TransformerEngine.
 - **`te`** builds on `core` with optional TE-parity integrations.
 
-**Status:** B0-B1 TE stack on the complete C0-C14 core, with byte-pinned
+**Status:** B0-B2 TE stack on the complete C0-C14 core, with byte-pinned
 PyTorch v2.11 and TransformerEngine v2.16 references.
 See `PROVENANCE.md` for the upstream baselines and commit map.
 
@@ -73,6 +73,16 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
   Every explicit warmup iteration executes `backward_dw()` only at its real
   fractional schedule step; the synthetic no-order path keeps the immediate
   post-backward compatibility behavior.
+- Official TE v2.16 quantization controls are available through `enabled`,
+  `calibrating`, `recipe`, `amax_reduction_group`, and
+  `cache_quantized_params`. Per-callable enable flags, TE's default recipe,
+  graph-aware autocast, backward amax updates, and first-microbatch cached-weight
+  control match the released helper. This unreleased package deliberately omits TE's
+  already-deprecated `fp8_*` aliases; post-v2.16 #3015 state
+  getters/setters are intentionally excluded.
+- Quantization support remains lazy: omitting every quantization argument takes
+  the pure-PyTorch path without importing TE. With cached quantized parameters,
+  replay must provide the reserved boolean `is_first_microbatch` keyword.
 
 ## Source layout
 
@@ -82,12 +92,13 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
 - `_hooks.py` owns capture-time hook containers and validation.
 - `_buffers.py` owns static-buffer weak-reference helpers.
 - `_te.py` is the only lazy TransformerEngine import/version boundary.
+- `_quantization.py` owns the clean TE v2.16 quantization option surface.
 
 ## Branches
 
 - **`core`** — complete pure-PyTorch C0-C14 stack.
-- **`te`** — B0-B1 are implemented here; B2-B4 add FP8/quantization options,
-  TE RNG tracking, and TE module-state preservation.
+- **`te`** — B0-B2 are implemented here; B3-B4 add TE graph-safe RNG tracking
+  and TE/FP8 module-state preservation.
 
 ## Install
 

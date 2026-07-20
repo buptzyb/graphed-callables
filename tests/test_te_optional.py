@@ -120,6 +120,23 @@ def test_compatible_version_with_broken_extension_fails_fast(monkeypatch):
     assert isinstance(caught.value.__cause__, OSError)
 
 
+def test_compatible_te_with_broken_quantization_runtime_fails_fast(monkeypatch):
+    adapter = _reset_adapter(monkeypatch)
+    module = ModuleType("transformer_engine.pytorch")
+    monkeypatch.setattr(adapter.metadata, "version", lambda _distribution: "2.16.0")
+
+    def load(name):
+        if name == "transformer_engine.pytorch":
+            return module
+        raise OSError("missing quantization extension")
+
+    monkeypatch.setattr(adapter.importlib, "import_module", load)
+    with pytest.raises(RuntimeError, match="FP8 graph capture requires.*quantization") as caught:
+        adapter.require_te_quantization("FP8 graph capture")
+    assert "missing quantization extension" in str(caught.value)
+    assert isinstance(caught.value.__cause__, OSError)
+
+
 @pytest.mark.parametrize("version", ("unknown", "2", "v2.16"))
 def test_unparseable_te_version_is_incompatible(monkeypatch, version):
     adapter = _reset_adapter(monkeypatch)

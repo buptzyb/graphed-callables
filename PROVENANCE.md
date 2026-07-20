@@ -45,6 +45,7 @@ self-contained support domains are extracted.
 | `_hooks.py` | Capture-time hook container types and validation | TE PR #2831 and TE v2.16 warmup hooks |
 | `_buffers.py` | Static-buffer weak-reference helpers | TE v2.16 `graph.py` (#1234) |
 | `_te.py` | Lazy TE 2.16 import and version boundary | Project-owned compatibility adapter |
+| `_quantization.py` | Clean released quantization controls and validation | TE v2.16 wrapper, without deprecated aliases |
 
 ## Commit map
 
@@ -72,6 +73,7 @@ self-contained support domains are extracted.
 |--------|------|--------|
 | B0 | version-bounded `[te]` extra, lazy import, and fail-fast adapter | project-owned (BSD-3-Clause); compatibility target is official TE v2.16 |
 | B1 | import-free delayed `backward_dw` graphs, half-step order, fused-container discovery, replay hooks, and reset integration | TE #1948 @ `6273cede50f50f6e48314fddb9d22da2d16ef871`, #1951 @ `e0204fbbe0ee048d8372e1f7fe17adcf6da3fdc9`, #2376 @ `b3c25057405fc35d10be8109b635696e341ccf86`, and #2614 @ `2894e4931cfafe767018a94bade958f046ad635d` as present in TE v2.16 (Apache-2.0); project-owned duck-typed boundary, stricter one-to-one schedule diagnostics, and fractional warmup half-steps completing PR #2831 @ `9ad510399a71b2273a35f1caba9393ff771fcc82` |
+| B2 | released quantization options, graph autocast, amax update, and cached-weight replay control | official TE v2.16 `graph.py` @ `4220403e831d29e93868f7793693ea83f6b8b05b`, with this unreleased package deliberately omitting TE's deprecated `fp8_*` aliases; wrapper behavior consolidated by TE #2888 @ `c9035a4854edb67dc896ed0e129e3e7ecbf52251` (Apache-2.0); project-owned lazy optional-TE boundary and fresh-process import-isolation tests |
 
 ## Recorded decisions
 
@@ -104,3 +106,5 @@ self-contained support domains are extracted.
 | Buffer reuse can overwrite a shared grad-output buffer if another backward is captured between a dgrad and its wgrad half-step | TE #2376 half-step schedule composed with TE #1992 grad-output deduplication |
 | A module captured in training and later driven in evaluation can retain delayed-wgrad state from the training graph | TE forward-wrapper training-state behavior plus TE #1948 |
 | The attached `backward_dw` attribute shadows a module method with the same name | TE #1948 attribute attachment |
+| `is_first_microbatch` is reserved for cached-quantized-weight replay control and cannot be a sampled callable kwarg | TE v2.16 `cache_quantized_params` protocol plus project-owned early reserved-name diagnosis |
+| Quantized graph replay must run inside the same released TE autocast regime expected by the captured module; the helper restores its temporary class-level `__call__` wrapper after capture | TE v2.16 quantization wrapper and replay contract |
