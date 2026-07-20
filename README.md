@@ -10,7 +10,7 @@ This repository maintains baseline-specific stacked branches:
 - `torch2.13/core+te2.19` adds optional TransformerEngine integration on top of
   the exact `core` tip.
 
-## Implemented through B3
+## Implemented through B4
 
 - Complete reference-only snapshots of PyTorch v2.13.0 and the
   TransformerEngine 2.19 graph oracle at PR #3427 head `a3f1d527`, based on
@@ -81,7 +81,8 @@ This repository maintains baseline-specific stacked branches:
 - Every returned wrapper has an idempotent, terminal per-invocation `reset()`
   method that releases its forward, backward, and, when present,
   delayed-weight-gradient CUDA graphs together with captured static tensor,
-  parameter, and delayed-weight module references. Forward replay, backward
+  parameter, delayed-weight module, and TE/FP8 participating-module references.
+  Forward replay, backward
   replay, eager module fallback, and `backward_dw()` all raise the same
   `RuntimeError` after reset. Plain callables and explicit ordered
   wrappers can then be captured again from their original callable.
@@ -93,7 +94,8 @@ weak-reference views and project-owned pytree-compatible buffer signatures.
 `graph.py` retains the ordered reuse/lifetime loop so its control flow remains
 directly comparable with the pinned TE oracle. `_quantization.py` owns pure
 normalization of the five current quantization options. `_te_state.py` owns
-only TE tracker generator discovery now and expands to TE module state in B4;
+TE tracker generator discovery plus TE/FP8 module-state save, restore, and
+replay preparation;
 generic generator validation, state lifetime, and graph registration remain in
 the pure-torch `_rng.py`. `_te.py` is the lazy import and version boundary.
 
@@ -141,6 +143,15 @@ merely to discover tracker state. B3 never scans arbitrary Python objects: a
 custom generator outside the TE tracker must be passed in `extra_generators`.
 Reset and recapture after changing either the explicit or tracker generator
 set, because existing graphs retain the generators active at construction.
+
+B4 saves and restores DelayedScaling tensor and metadata state for
+`TransformerEngineBaseModule` and fused `BasicOperation` instances around
+capture. Replay refreshes the active recipe, reduction group, and global amax
+buffer only for TE submodules that actually participated in that invocation's
+forward pass. A changed module tree is diagnosed explicitly instead of
+misapplying saved state. Previously uninitialized quantized operations retain
+the capture-created static FP8 objects required by their graphs, and `reset()`
+releases the per-invocation participating-module set.
 
 ## Development
 

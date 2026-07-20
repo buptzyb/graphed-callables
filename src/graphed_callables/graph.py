@@ -27,7 +27,14 @@ from ._rng import (
     _GeneratorStateGuard,
     _register_extra_generators,
 )
-from ._te_state import _get_te_tracker_generators
+from ._te_state import (
+    _FP8ModuleState,
+    _get_te_tracker_generators,
+    _prepare_te_state_for_replay,
+    _te_state_modules,
+    restore_fp8_tensors,
+    save_fp8_tensors,
+)
 
 if TYPE_CHECKING:
     from torch.cuda import _POOL_HANDLE
@@ -127,6 +134,7 @@ def _make_graphed_callables(
     capture_time_hooks: list[_CaptureTimeHooks | None] | None = None,
     cache_quantized_params: bool = False,
     _quantization: object | None = None,
+    _te_graph_runtime: object | None = None,
 ) -> _ModuleOrCallable | tuple[_ModuleOrCallable, ...]:
     """Internal implementation for :func:`make_graphed_callables`."""
     if torch.is_autocast_enabled() and torch.is_autocast_cache_enabled():
@@ -590,11 +598,11 @@ def _make_graphed_callables(
                 f"during warmup iteration {warmup_iter}."
             )
 
-    quantization_manager = (
-        getattr(_quantization, "FP8GlobalStateManager")
-        if _quantization is not None
-        else None
-    )
+    quantization_manager = None
+    if _te_graph_runtime is not None:
+        quantization_manager = _te_graph_runtime.FP8GlobalStateManager
+    elif _quantization is not None:
+        quantization_manager = getattr(_quantization, "FP8GlobalStateManager")
     if cache_quantized_params:
         if quantization_manager is None:
             raise AssertionError(
@@ -612,6 +620,7 @@ def _make_graphed_callables(
     # execute BasicOperations without their Module.__call__, so initialized
     # `_module_groups[*]._basic_ops` are traversed from container hooks.
     visited_dw_modules: dict[int, set[typing.Any]] = {}
+    visited_te_state_modules: dict[int, set[torch.nn.Module]] = {}
     need_bwd_dw_graph: dict[int, bool] = {}
 
     def _dw_protocol_modules(module: torch.nn.Module) -> tuple[typing.Any, ...]:
@@ -690,6 +699,11 @@ def _make_graphed_callables(
             modules = _dw_protocol_modules(module)
             if modules:
                 visited_dw_modules.setdefault(invocation_idx, set()).update(modules)
+            state_modules = _te_state_modules(module, _te_graph_runtime)
+            if state_modules:
+                visited_te_state_modules.setdefault(invocation_idx, set()).update(
+                    state_modules
+                )
 
         _run_capture_time_hooks(callable_idx, "forward_pre_hooks")
 
@@ -1420,6 +1434,7 @@ def _make_graphed_callables(
         graph_idx: int,
         release_static_state: Callable[[], None],
         ensure_not_reset: Callable[[], None],
+        te_state_modules: set[torch.nn.Module],
     ) -> tuple[Callable[[], None], Callable[[], None]]:
         """Bind delayed-wgrad replay and lifetime control to one invocation."""
 
@@ -1464,6 +1479,7 @@ def _make_graphed_callables(
             bwd_graph = None  # type: ignore[assignment]
             bwd_dw_graph = None  # type: ignore[assignment]
             dw_modules = ()
+            te_state_modules.clear()
             release_static_state()
 
         return backward_dw, reset
@@ -1491,6 +1507,7 @@ def _make_graphed_callables(
             ),
         )
 
+        te_state_modules = visited_te_state_modules.get(i, set())
         if isinstance(func, torch.nn.Module):
 
             def make_graphed_forward(
@@ -1499,6 +1516,7 @@ def _make_graphed_callables(
                 graphed: Callable[_P, _R],
                 orig_fwd: Callable[_P, _R],
                 ensure_not_reset: Callable[[], None],
+                te_state_modules: set[torch.nn.Module],
             ) -> Callable[_P, _R]:
                 def new_fwd(*user_args: _P.args, **user_kwargs: _P.kwargs) -> _R:
                     ensure_not_reset()
@@ -1506,6 +1524,9 @@ def _make_graphed_callables(
                     # If the module's training-or-eval state matches what we graphed,
                     # run the graph, otherwise run the original forward method
                     if func.training == graph_training_state:
+                        _prepare_te_state_for_replay(
+                            te_state_modules, _te_graph_runtime
+                        )
                         return graphed(*user_args, **user_kwargs)
                     else:
                         return orig_fwd(*user_args, **user_kwargs)
@@ -1518,6 +1539,7 @@ def _make_graphed_callables(
                 graphed,
                 func.forward,
                 ensure_not_reset,
+                te_state_modules,
             )
             if order_was_none:
                 func.forward = forward
@@ -1531,6 +1553,7 @@ def _make_graphed_callables(
             i,
             release_static_state,
             ensure_not_reset,
+            te_state_modules,
         )
         setattr(ret[-1], "backward_dw", backward_dw_func)
         setattr(ret[-1], "reset", reset_func)
@@ -1752,14 +1775,14 @@ def make_graphed_callables(
             the import-free ``need_backward_dw()`` / ``backward_dw()`` protocol.
         reset(): Release this invocation's captured forward, backward, and
             delayed weight-gradient CUDA graphs together with captured static
-            tensor, parameter, and delayed-weight module references. Reset is
-            idempotent and terminal: subsequent forward, backward,
-            eager-fallback, and ``backward_dw`` entry points raise the same
-            ``RuntimeError``. Plain callables and explicit-``_order`` wrappers
-            can be captured again from their original callable. A module
-            captured without explicit ``_order`` cannot be recaptured in place
-            because its ``forward`` remains the retired graph wrapper; use a
-            fresh module instead.
+            tensor, parameter, delayed-weight module, and TE/FP8 participating-
+            module references. Reset is idempotent and terminal: subsequent
+            forward, backward, eager-fallback, and ``backward_dw`` entry points
+            raise the same ``RuntimeError``. Plain callables and explicit-
+            ``_order`` wrappers can be captured again from their original
+            callable. A module captured without explicit ``_order`` cannot be
+            recaptured in place because its ``forward`` remains the retired
+            graph wrapper; use a fresh module instead.
 
     .. note::
         The ``requires_grad`` state of each Tensor leaf in ``sample_args`` and
@@ -1783,6 +1806,13 @@ def make_graphed_callables(
         outside the tracker must be passed through ``extra_generators``. If the
         graph-safe tracker API is unavailable, the core default-and-explicit
         generator path remains active without importing TE on ordinary calls.
+
+    .. note::
+        The optional TE 2.19 path preserves TE/FP8 module state around
+        capture: DelayedScaling scale, amax-history, recipe, and reduction-
+        group metadata for TE base modules and fused BasicOperations. At replay,
+        only modules that actually participated in that invocation's forward pass
+        receive refreshed TE recipe/group and global amax-buffer registration.
 
     .. warning::
         This API is in beta and may change in future releases.
@@ -1828,6 +1858,9 @@ def make_graphed_callables(
     rng_guard: _GeneratorStateGuard | None = None
     set_capture_start()
     old_call_funcs: dict[type, Callable[..., object]] = {}
+    te_graph_runtime = None
+    te_state_callables: tuple[torch.nn.Module, ...] = ()
+    saved_fp8_tensors: list[_FP8ModuleState] | None = None
     try:
         te_runtime_loaded = False
         if "transformer_engine.pytorch" in sys.modules:
@@ -1887,13 +1920,22 @@ def make_graphed_callables(
                 module_cls.__call__ = quantized_call
 
         if quantization_options.requested or te_runtime_loaded:
-            from ._te import require_te_rng
+            from ._te import require_te_graph, require_te_rng
 
+            te_graph_runtime = require_te_graph("TE/FP8 module-state capture")
+            te_state_callables = tuple(
+                module
+                for module in original_callables
+                if isinstance(module, torch.nn.Module)
+            )
+            saved_fp8_tensors = save_fp8_tensors(
+                te_state_callables, recipe, te_graph_runtime
+            )
             try:
                 rng_runtime = require_te_rng("TE graph-safe RNG capture")
             except RuntimeError:
-                # The optional tracker API is not required for the pure-torch
-                # default and explicitly supplied generator path.
+                # B4 module state does not make the optional tracker API
+                # mandatory for C6's default-and-explicit generator path.
                 te_tracker_generators: tuple[torch.Generator, ...] = ()
             else:
                 te_tracker_generators = _get_te_tracker_generators(rng_runtime)
@@ -1925,6 +1967,7 @@ def make_graphed_callables(
             capture_time_hooks=capture_time_hooks,
             cache_quantized_params=quantization_options.cache_quantized_params,
             _quantization=quantization,
+            _te_graph_runtime=te_graph_runtime,
         )
     finally:
         try:
@@ -1935,4 +1978,11 @@ def make_graphed_callables(
                 if rng_guard is not None:
                     rng_guard.restore()
             finally:
-                set_capture_end()
+                try:
+                    restore_fp8_tensors(
+                        te_state_callables,
+                        saved_fp8_tensors,
+                        te_graph_runtime,
+                    )
+                finally:
+                    set_capture_end()

@@ -117,9 +117,22 @@ def require_te_rng(feature: str) -> ModuleType:
         ) from error
 
 
+def require_te_graph(feature: str) -> ModuleType:
+    """Return TE 2.19's CUDA graph runtime lazily."""
+    module = require_te(feature)
+    try:
+        return importlib.import_module(f"{module.__name__}.graph")
+    except Exception as error:  # exact loader failure is environment-specific
+        raise RuntimeError(
+            f"{feature} requires TransformerEngine PyTorch 2.19.x "
+            f"CUDA graph support. Loader error: {error}"
+        ) from error
+
+
 __all__ = [
     "compatible_te_is_loaded",
     "require_te",
+    "require_te_graph",
     "require_te_quantization",
     "require_te_rng",
     "te_available",
