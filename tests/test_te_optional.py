@@ -76,6 +76,31 @@ def test_top_level_import_does_not_load_adapter_or_te():
     assert completed.returncode == 0, completed.stderr
 
 
+def test_core_feature_call_does_not_load_adapter_or_te():
+    pythonpath = os.pathsep.join(
+        path for path in (str(SRC), os.environ.get("PYTHONPATH")) if path
+    )
+    code = (
+        "import sys\n"
+        "import graphed_callables.graph as graph\n"
+        "sentinel = object()\n"
+        "graph._make_graphed_callables = lambda *args, **kwargs: sentinel\n"
+        "assert graph.make_graphed_callables(lambda: None, ()) is sentinel\n"
+        "assert 'graphed_callables._te' not in sys.modules\n"
+        "assert not any(name.startswith('transformer_engine') "
+        "for name in sys.modules)\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=ROOT,
+        env={**os.environ, "PYTHONPATH": pythonpath},
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+
+
 def test_absent_te_reports_install_action_and_caches_failure(monkeypatch):
     adapter = _reset_adapter(monkeypatch)
     queries = []
@@ -143,6 +168,25 @@ def test_compatible_version_with_broken_extension_fails_fast(monkeypatch):
     with pytest.raises(RuntimeError, match="TE backward_dw requires.*2.19") as caught:
         adapter.require_te("TE backward_dw")
     assert "missing TE shared library" in str(caught.value)
+    assert isinstance(caught.value.__cause__, OSError)
+
+
+def test_compatible_te_with_broken_quantization_runtime_fails_fast(monkeypatch):
+    adapter = _reset_adapter(monkeypatch)
+    module = ModuleType("transformer_engine.pytorch")
+    monkeypatch.setattr(adapter.metadata, "version", lambda _distribution: "2.19.0")
+
+    def load(name):
+        if name == "transformer_engine.pytorch":
+            return module
+        raise OSError("missing quantization extension")
+
+    monkeypatch.setattr(adapter.importlib, "import_module", load)
+    with pytest.raises(
+        RuntimeError, match="FP8 graph capture requires.*quantization"
+    ) as caught:
+        adapter.require_te_quantization("FP8 graph capture")
+    assert "missing quantization extension" in str(caught.value)
     assert isinstance(caught.value.__cause__, OSError)
 
 

@@ -10,7 +10,7 @@ This repository maintains baseline-specific stacked branches:
 - `torch2.13/core+te2.19` adds optional TransformerEngine integration on top of
   the exact `core` tip.
 
-## Implemented through B1
+## Implemented through B2
 
 - Complete reference-only snapshots of PyTorch v2.13.0 and the
   TransformerEngine 2.19 graph oracle at PR #3427 head `a3f1d527`, based on
@@ -91,7 +91,9 @@ This repository maintains baseline-specific stacked branches:
 The runtime helper boundary now also includes `_buffers.py` for TE-derived
 weak-reference views and project-owned pytree-compatible buffer signatures.
 `graph.py` retains the ordered reuse/lifetime loop so its control flow remains
-directly comparable with the pinned TE oracle.
+directly comparable with the pinned TE oracle. `_quantization.py` owns pure
+normalization of the five current quantization options, while `_te.py` remains
+the only lazy import and version boundary.
 
 The optional `[te]` extra installs `transformer-engine[pytorch]>=2.19,<2.20`.
 TransformerEngine is imported lazily only when a TE-specific feature requests
@@ -110,6 +112,20 @@ by running the half-step immediately after backward. Returned wrappers expose
 their retained state together. Buffer reuse follows the same strict half-step
 ordering and lifetime rules. Explicit graph-safe generators are registered
 with forward, backward, and delayed-weight-gradient graph groups.
+
+TE 2.19 quantization capture is available through `enabled`, `calibrating`,
+`recipe`, `amax_reduction_group`, and `cache_quantized_params`. Per-callable
+enable flags select graph-aware TE autocast; enabling quantization without an
+explicit recipe uses TE's default recipe. The helper restores its temporary
+class-level call wrappers on every success or failure and leaves the base path
+free of TE imports when all five options are omitted.
+
+Cached quantized parameters use TE PR #3015's public state-manager API. Replay
+then requires the reserved boolean `is_first_microbatch`: the first microbatch
+updates the cached quantized weights and later microbatches reuse them. The
+same first-module boundary performs TE's backward amax reduction/update. This
+standalone package exposes only the five current option names and carries no
+deprecated compatibility spellings from TE's older public API.
 
 ## Development
 

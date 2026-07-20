@@ -19,6 +19,7 @@ from torch import Tensor
 
 from ._buffers import _grad_output_signature, _sample_signature, make_weak_ref
 from ._hooks import _canonicalize_capture_time_hooks, _CaptureTimeHooks
+from ._quantization import _canonicalize_quantization_options
 from ._rng import (
     _canonicalize_extra_generators,
     _GeneratorStateGuard,
@@ -121,6 +122,8 @@ def _make_graphed_callables(
     pre_warmup_hook: Callable[[], None] | None = None,
     post_warmup_hook: Callable[[], None] | None = None,
     capture_time_hooks: list[_CaptureTimeHooks | None] | None = None,
+    cache_quantized_params: bool = False,
+    _quantization: object | None = None,
 ) -> _ModuleOrCallable | tuple[_ModuleOrCallable, ...]:
     """Internal implementation for :func:`make_graphed_callables`."""
     if torch.is_autocast_enabled() and torch.is_autocast_cache_enabled():
@@ -354,7 +357,11 @@ def _make_graphed_callables(
         )
     if not all(isinstance(key, str) for kwargs in _sample_kwargs for key in kwargs):
         raise TypeError("sample_kwargs keys must all be strings.")
-    replay_control_keys = {"cuda_graph_stream", "cuda_graph_event"}
+    replay_control_keys = {
+        "cuda_graph_stream",
+        "cuda_graph_event",
+        "is_first_microbatch",
+    }
     for invocation_idx, kwargs in enumerate(_sample_kwargs):
         conflicts = sorted(replay_control_keys.intersection(kwargs))
         if conflicts:
@@ -579,6 +586,19 @@ def _make_graphed_callables(
                 "The set of module parameters receiving gradients changed "
                 f"during warmup iteration {warmup_iter}."
             )
+
+    quantization_manager = (
+        getattr(_quantization, "FP8GlobalStateManager")
+        if _quantization is not None
+        else None
+    )
+    if cache_quantized_params:
+        if quantization_manager is None:
+            raise AssertionError(
+                "cache_quantized_params requires the TE quantization runtime."
+            )
+        # TE #3015 keeps this CUDA scalar behind its public state-manager API.
+        quantization_manager.set_skip_fp8_weight_update_tensor(False)
 
     fwd_graphs = [torch.cuda.CUDAGraph() for _ in _sample_args]
     bwd_graphs = [torch.cuda.CUDAGraph() for _ in _sample_args]
@@ -1206,12 +1226,20 @@ def _make_graphed_callables(
             # pyrefly: ignore [bad-override]
             def forward(
                 ctx: typing.Any,
+                skip_fp8_weight_update: bool | None,
                 cuda_graph_stream: torch.cuda.Stream,
                 cuda_graph_event: torch.cuda.Event | None,
                 *inputs: Tensor,
             ) -> tuple[Tensor | None, ...]:
                 ensure_not_reset()
 
+                ctx.is_first_module = False
+                if quantization_manager is not None:
+                    ctx.is_first_module = quantization_manager.is_first_fp8_module()
+                    if ctx.is_first_module and skip_fp8_weight_update is not None:
+                        quantization_manager.set_skip_fp8_weight_update_tensor(
+                            skip_fp8_weight_update
+                        )
                 ctx.cuda_graph_stream = cuda_graph_stream
                 ctx.cuda_graph_event = cuda_graph_event
                 # At this stage, only the user args may (potentially) be new tensors.
@@ -1271,6 +1299,13 @@ def _make_graphed_callables(
                 else:
                     bwd_graph.replay()
 
+                # The first FP8 module closes the backward autocast step and
+                # updates/reduces the step's quantization scale state.
+                if ctx.is_first_module:
+                    quantization_manager.reduce_and_update_fp8_tensors(
+                        forward=False
+                    )
+
                 # Input args that didn't require grad expect a None gradient.
                 if not isinstance(static_grad_inputs, tuple):
                     raise AssertionError(
@@ -1284,10 +1319,22 @@ def _make_graphed_callables(
                         grad_inputs.append(grad_input.detach().clone())
                     else:
                         grad_inputs.append(grad_input.detach())
-                return (None, None) + tuple(grad_inputs)
+                return (None, None, None) + tuple(grad_inputs)
 
         def functionalized(*user_args: object, **user_kwargs: object) -> object:
             ensure_not_reset()
+
+            # Decide whether TE should update cached quantized weights.
+            skip_fp8_weight_update = None
+            if cache_quantized_params:
+                if "is_first_microbatch" not in user_kwargs or not isinstance(
+                    user_kwargs["is_first_microbatch"], bool
+                ):
+                    raise ValueError(
+                        "`is_first_microbatch` boolean kwarg must be provided "
+                        "for FP8 weight caching."
+                    )
+                skip_fp8_weight_update = not user_kwargs.pop("is_first_microbatch")
 
             # The replay stream first waits for the caller stream. An optional
             # external event recorded inside the graph can provide the return
@@ -1339,6 +1386,7 @@ def _make_graphed_callables(
                 )
 
             out = Graphed.apply(
+                skip_fp8_weight_update,
                 cuda_graph_stream,
                 cuda_graph_event,
                 *(tuple(flatten_user_args) + module_params),
@@ -1499,6 +1547,11 @@ def make_graphed_callables(
     pool: _POOL_HANDLE | None = None,
     *,
     sample_kwargs: dict[str, object] | None = None,
+    enabled: bool | None = None,
+    calibrating: bool | None = None,
+    recipe: object | None = None,
+    amax_reduction_group: object | None = None,
+    cache_quantized_params: bool | None = None,
     _order: list[int | float] | None = None,
     _num_layers_per_chunk: int | list[int] | None = None,
     retain_graph_in_backward: bool = False,
@@ -1520,6 +1573,11 @@ def make_graphed_callables(
     pool: _POOL_HANDLE | None = None,
     *,
     sample_kwargs: tuple[dict[str, object], ...] | None = None,
+    enabled: bool | tuple[bool, ...] | None = None,
+    calibrating: bool | None = None,
+    recipe: object | None = None,
+    amax_reduction_group: object | None = None,
+    cache_quantized_params: bool | None = None,
     _order: list[int | float] | None = None,
     _num_layers_per_chunk: int | list[int] | None = None,
     retain_graph_in_backward: bool = False,
@@ -1540,6 +1598,11 @@ def make_graphed_callables(
     pool: _POOL_HANDLE | None = None,
     *,
     sample_kwargs: dict[str, object] | tuple[dict[str, object], ...] | None = None,
+    enabled: bool | tuple[bool, ...] | None = None,
+    calibrating: bool | None = None,
+    recipe: object | None = None,
+    amax_reduction_group: object | None = None,
+    cache_quantized_params: bool | None = None,
     _order: list[int | float] | None = None,
     _num_layers_per_chunk: int | list[int] | None = None,
     retain_graph_in_backward: bool = False,
@@ -1647,7 +1710,27 @@ def make_graphed_callables(
             callback receives the original callable, runs outside CUDA graph
             context, and must return ``None``. Default: ``None``.
 
+    Quantization parameters:
+        enabled (bool or tuple of bool, optional): Enable TE low-precision
+            quantization for each original callable. A tuple must have one
+            entry per callable. If any entry is true and ``recipe`` is omitted,
+            TE 2.19's default recipe is used. Default: ``False``.
+        calibrating (bool, optional): Collect quantization statistics while
+            low-precision execution is disabled. Default: ``False``.
+        recipe (TE Recipe, optional): Low-precision recipe passed to TE's
+            graph-aware quantization autocast.
+        amax_reduction_group (ProcessGroup, optional): Group over which TE
+            reduces amax values at the end of a training step.
+        cache_quantized_params (bool, optional): Cache quantized weights across
+            microbatches. Replay must provide the reserved boolean keyword
+            ``is_first_microbatch`` so TE updates cached weights only on the
+            first microbatch. Default: ``False``.
+
     Replay-time keyword arguments:
+        is_first_microbatch (bool): Required when
+            ``cache_quantized_params=True``. ``True`` updates cached quantized
+            weights; ``False`` reuses them. This replay-control keyword is not
+            passed to the captured callable.
         cuda_graph_stream (torch.cuda.Stream, optional): Replay both forward
             and backward graphs on this stream. The replay stream first waits
             for the caller stream. If omitted, replay uses the current caller
@@ -1730,7 +1813,60 @@ def make_graphed_callables(
     canonical_extra_generators = _canonicalize_extra_generators(extra_generators)
     rng_guard = _GeneratorStateGuard(canonical_extra_generators)
     set_capture_start()
+    old_call_funcs: dict[type, Callable[..., object]] = {}
     try:
+        original_callables = callables if isinstance(callables, tuple) else (callables,)
+        quantization_options = _canonicalize_quantization_options(
+            len(original_callables),
+            enabled=enabled,
+            calibrating=calibrating,
+            recipe=recipe,
+            amax_reduction_group=amax_reduction_group,
+            cache_quantized_params=cache_quantized_params,
+        )
+
+        quantization = None
+        recipe = quantization_options.recipe
+        if quantization_options.requested:
+            from ._te import require_te_quantization
+
+            quantization = require_te_quantization("quantized graph capture")
+            if any(quantization_options.enabled) and recipe is None:
+                recipe = quantization.get_default_fp8_recipe()
+            elif not any(quantization_options.enabled):
+                recipe = None
+
+            module_uses_quantization = dict(
+                zip(
+                    (id(module) for module in original_callables),
+                    quantization_options.enabled,
+                )
+            )
+            for module in original_callables:
+                if not isinstance(module, torch.nn.Module):
+                    raise TypeError(f"Graphing for {type(module)} is not supported.")
+                module_cls = type(module)
+                if module_cls in old_call_funcs:
+                    continue
+                old_call_funcs[module_cls] = module_cls.__call__
+
+                def quantized_call(
+                    self: torch.nn.Module,
+                    *args: object,
+                    _module_cls: type = module_cls,
+                    **kwargs: object,
+                ) -> object:
+                    with quantization.autocast(
+                        enabled=module_uses_quantization.get(id(self), False),
+                        calibrating=quantization_options.calibrating,
+                        recipe=recipe,
+                        amax_reduction_group=quantization_options.amax_reduction_group,
+                        _graph=True,
+                    ):
+                        return old_call_funcs[_module_cls](self, *args, **kwargs)
+
+                module_cls.__call__ = quantized_call
+
         return _make_graphed_callables(
             callables,
             sample_args,
@@ -1747,9 +1883,15 @@ def make_graphed_callables(
             pre_warmup_hook=pre_warmup_hook,
             post_warmup_hook=post_warmup_hook,
             capture_time_hooks=capture_time_hooks,
+            cache_quantized_params=quantization_options.cache_quantized_params,
+            _quantization=quantization,
         )
     finally:
         try:
-            rng_guard.restore()
+            for module_cls, old_call in old_call_funcs.items():
+                module_cls.__call__ = old_call
         finally:
-            set_capture_end()
+            try:
+                rng_guard.restore()
+            finally:
+                set_capture_end()

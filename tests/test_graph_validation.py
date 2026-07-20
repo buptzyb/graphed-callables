@@ -27,6 +27,11 @@ def test_first_five_signature_parameters_match_torch_native():
     ]
     assert [parameter.name for parameter in list(ours.parameters.values())[5:]] == [
         "sample_kwargs",
+        "enabled",
+        "calibrating",
+        "recipe",
+        "amax_reduction_group",
+        "cache_quantized_params",
         "_order",
         "_num_layers_per_chunk",
         "retain_graph_in_backward",
@@ -80,6 +85,21 @@ def test_non_tensor_sample_args_rejected_before_cuda():
     lin = torch.nn.Linear(4, 4)
     with pytest.raises(AssertionError, match="only Tensors"):
         make_graphed_callables(lin, (torch.randn(2, 4), 7))
+
+
+@pytest.mark.parametrize(
+    "reserved_key",
+    ("cuda_graph_stream", "cuda_graph_event", "is_first_microbatch"),
+)
+def test_sample_kwargs_reject_replay_control_names(reserved_key):
+    module = torch.nn.Linear(4, 4)
+    sample = torch.randn(2, 4, requires_grad=True)
+    with pytest.raises(ValueError, match="reserved replay-control keys"):
+        make_graphed_callables(
+            module,
+            (sample,),
+            sample_kwargs={reserved_key: sample},
+        )
 
 
 def test_capture_state_helpers_are_public():

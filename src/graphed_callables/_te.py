@@ -79,4 +79,21 @@ def require_te(feature: str) -> ModuleType:
     return module
 
 
-__all__ = ["require_te", "te_available", "te_required_error"]
+def require_te_quantization(feature: str) -> ModuleType:
+    """Return TE 2.19's quantization runtime lazily."""
+    module = require_te(feature)
+    try:
+        return importlib.import_module(f"{module.__name__}.quantization")
+    except Exception as error:  # exact loader failure is environment-specific
+        raise RuntimeError(
+            f"{feature} requires TransformerEngine PyTorch 2.19.x "
+            f"quantization support. Loader error: {error}"
+        ) from error
+
+
+__all__ = [
+    "require_te",
+    "require_te_quantization",
+    "te_available",
+    "te_required_error",
+]
