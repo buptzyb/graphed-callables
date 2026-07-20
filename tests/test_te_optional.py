@@ -168,6 +168,23 @@ def test_compatible_te_with_broken_rng_runtime_fails_fast(monkeypatch):
     assert isinstance(caught.value.__cause__, OSError)
 
 
+def test_compatible_te_with_broken_graph_runtime_fails_fast(monkeypatch):
+    adapter = _reset_adapter(monkeypatch)
+    module = ModuleType("transformer_engine.pytorch")
+    monkeypatch.setattr(adapter.metadata, "version", lambda _distribution: "2.16.0")
+
+    def load(name):
+        if name == "transformer_engine.pytorch":
+            return module
+        raise OSError("missing CUDA graph extension")
+
+    monkeypatch.setattr(adapter.importlib, "import_module", load)
+    with pytest.raises(RuntimeError, match="TE module state requires.*CUDA graph") as caught:
+        adapter.require_te_graph("TE module state")
+    assert "missing CUDA graph extension" in str(caught.value)
+    assert isinstance(caught.value.__cause__, OSError)
+
+
 @pytest.mark.parametrize("version", ("unknown", "2", "v2.16"))
 def test_unparseable_te_version_is_incompatible(monkeypatch, version):
     adapter = _reset_adapter(monkeypatch)

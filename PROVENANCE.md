@@ -46,7 +46,7 @@ self-contained support domains are extracted.
 | `_buffers.py` | Static-buffer weak-reference helpers | TE v2.16 `graph.py` (#1234) |
 | `_te.py` | Lazy TE 2.16 import and version boundary | Project-owned compatibility adapter |
 | `_quantization.py` | Clean released quantization controls and validation | TE v2.16 wrapper, without deprecated aliases |
-| `_te_state.py` | Graph-safe RNG generator registration | Released TE v2.16 state contracts |
+| `_te_state.py` | RNG registration plus TE/FP8 module-state save, restore, and replay preparation | Released TE v2.16 state contracts |
 
 ## Commit map
 
@@ -76,6 +76,7 @@ self-contained support domains are extracted.
 | B1 | import-free delayed `backward_dw` graphs, half-step order, fused-container discovery, replay hooks, and reset integration | TE #1948 @ `6273cede50f50f6e48314fddb9d22da2d16ef871`, #1951 @ `e0204fbbe0ee048d8372e1f7fe17adcf6da3fdc9`, #2376 @ `b3c25057405fc35d10be8109b635696e341ccf86`, and #2614 @ `2894e4931cfafe767018a94bade958f046ad635d` as present in TE v2.16 (Apache-2.0); project-owned duck-typed boundary, stricter one-to-one schedule diagnostics, and fractional warmup half-steps completing PR #2831 @ `9ad510399a71b2273a35f1caba9393ff771fcc82` |
 | B2 | released quantization options, graph autocast, amax update, and cached-weight replay control | official TE v2.16 `graph.py` @ `4220403e831d29e93868f7793693ea83f6b8b05b`, with this unreleased package deliberately omitting TE's deprecated `fp8_*` aliases; wrapper behavior consolidated by TE #2888 @ `c9035a4854edb67dc896ed0e129e3e7ecbf52251` (Apache-2.0); project-owned lazy optional-TE boundary and fresh-process import-isolation tests |
 | B3 | graph-safe TE RNG tracker snapshot, graph registration, restoration, and torch CUDA fallback | official TE v2.16 `graph.py` and `distributed.py` @ `4220403e831d29e93868f7793693ea83f6b8b05b`, including the released graph integration consolidated by TE #2888 @ `c9035a4854edb67dc896ed0e129e3e7ecbf52251` (Apache-2.0); project-owned exceptional-exit restoration and graph-group diagnostics |
+| B4 | TE base-module and BasicOperation DelayedScaling state save/restore plus replay-time recipe/group and global-buffer registration | official TE v2.16 `graph.py`, `module/base.py`, `ops/op.py`, and `quantization.py` @ `4220403e831d29e93868f7793693ea83f6b8b05b`, including the released wrapper consolidated by TE #2888 @ `c9035a4854edb67dc896ed0e129e3e7ecbf52251` (Apache-2.0); project-owned exact metadata restoration, module-tree size diagnosis, and per-invocation visited-module filtering |
 
 ## Recorded decisions
 
@@ -111,3 +112,5 @@ self-contained support domains are extracted.
 | `is_first_microbatch` is reserved for cached-quantized-weight replay control and cannot be a sampled callable kwarg | TE v2.16 `cache_quantized_params` protocol plus project-owned early reserved-name diagnosis |
 | Quantized graph replay must run inside the same released TE autocast regime expected by the captured module; the helper restores its temporary class-level `__call__` wrapper after capture | TE v2.16 quantization wrapper and replay contract |
 | TE graph-safe RNG generators added after capture are not registered with existing graphs; reset and recapture after changing the active tracker set | TE v2.16 captures the active `get_all_rng_states()` values once before graph construction |
+| `num_warmup_iters=0` cannot discover which TE submodules actually ran, so replay does not refresh their recipe/group metadata or global amax-buffer registration | TE v2.16 warmup-hook discovery |
+| Previously uninitialized TE modules with quantizers retain capture-created FP8 tensor state because the captured graph and replay-time global buffers require those static objects | TE v2.16 `save_fp8_tensors` initializes module recipe state before capture |

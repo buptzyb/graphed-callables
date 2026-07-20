@@ -7,7 +7,7 @@ This is a standalone repository maintained as two stacked branches:
 - **`core`** is the pure-PyTorch base and never imports TransformerEngine.
 - **`te`** builds on `core` with optional TE-parity integrations.
 
-**Status:** B0-B3 TE stack on the complete C0-C14 core, with byte-pinned
+**Status:** complete B0-B4 TE stack on the complete C0-C14 core, with byte-pinned
 PyTorch v2.11 and TransformerEngine v2.16 references.
 See `PROVENANCE.md` for the upstream baselines and commit map.
 
@@ -90,6 +90,12 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
   forward, backward, and delayed-wgrad graph; runtimes without graph-safe
   tracker APIs fall back to preserving the ordinary torch CUDA RNG state. A
   core-only call does not import TE merely to discover tracker state.
+- DelayedScaling capture saves and restores scale, amax-history, recipe, and
+  reduction-group metadata for `TransformerEngineBaseModule` and fused
+  `BasicOperation` instances. Replay refreshes the active recipe/group and
+  global amax-buffer registration only for TE submodules that actually ran in
+  that invocation's forward pass. A changed module-tree size is diagnosed
+  explicitly instead of misapplying saved state.
 
 ## Source layout
 
@@ -106,8 +112,7 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
 ## Branches
 
 - **`core`** — complete pure-PyTorch C0-C14 stack.
-- **`te`** — B0-B3 are implemented here; B4 adds TE/FP8 module-state
-  preservation.
+- **`te`** — complete B0-B4 optional TransformerEngine stack.
 
 ## Install
 
