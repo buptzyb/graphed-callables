@@ -10,6 +10,13 @@ This repository maintains baseline-specific stacked branches:
 - `torch2.13/core+te2.19` adds optional TransformerEngine integration on top of
   the exact `core` tip.
 
+**Status:** the v0.2.0 release tree contains the complete C0-C16 core stack,
+the complete B0-B4 optional TE stack, and the R0 packaging layer. Its byte-pinned
+oracles are PyTorch v2.13.0 and TransformerEngine commit `869f99c`, whose
+version file was `2.19.0.dev0` at the pin. R0 changes package metadata and
+release automation without changing graph runtime behavior. This repository
+history does not itself create a tag, GitHub Release, or PyPI publication.
+
 ## Implemented through B4
 
 - Complete reference-only snapshots of PyTorch v2.13.0 and the
@@ -82,8 +89,8 @@ This repository maintains baseline-specific stacked branches:
   method that releases its forward, backward, and, when present,
   delayed-weight-gradient CUDA graphs together with captured static tensor,
   parameter, delayed-weight module, and TE/FP8 participating-module references.
-  Forward replay, backward
-  replay, eager module fallback, and `backward_dw()` all raise the same
+  Forward replay, backward replay, eager module fallback, and `backward_dw()`
+  all raise the same
   `RuntimeError` after reset. Plain callables and explicit ordered
   wrappers can then be captured again from their original callable.
 - Differential CUDA output/gradient/error tests against the native helper. C2
@@ -95,9 +102,9 @@ weak-reference views and project-owned pytree-compatible buffer signatures.
 directly comparable with the pinned TE oracle. `_quantization.py` owns pure
 normalization of the five current quantization options. `_te_state.py` owns
 TE tracker generator discovery plus TE/FP8 module-state save, restore, and
-replay preparation;
-generic generator validation, state lifetime, and graph registration remain in
-the pure-torch `_rng.py`. `_te.py` is the lazy import and version boundary.
+replay preparation; generic generator validation, state lifetime, and graph
+registration remain in the pure-torch `_rng.py`. `_te.py` is the lazy import
+and version boundary.
 
 The optional `[te]` extra installs `transformer-engine[pytorch]>=2.19,<2.20`.
 TransformerEngine is imported lazily only when a TE-specific feature requests
@@ -153,14 +160,45 @@ misapplying saved state. Previously uninitialized quantized operations retain
 the capture-created static FP8 objects required by their graphs, and `reset()`
 releases the per-invocation participating-module set.
 
+## Branches
+
+- `torch2.13/core` is the complete C0-C16 pure-PyTorch stack.
+- `torch2.13/core+te2.19` is the complete B0-B4 optional TransformerEngine
+  stack plus the R0 v0.2.0 packaging layer.
+
+## Install
+
+PyTorch 2.13 is required. TransformerEngine remains optional:
+
+```bash
+pip install graphed-callables
+pip install 'graphed-callables[te]'
+```
+
 ## Development
 
 PyTorch 2.13 and Python 3.10 or newer are required.
 
 ```bash
 python -m pip install -e '.[test]'
-python -m pip install -e '.[te]'
+python -m pip install -e '.[test,te]'
 python -m pytest -q
 ```
+
+## Release verification
+
+R0 artifacts are checked locally and in CI before publication:
+
+```bash
+python -m build
+python scripts/check_release_artifacts.py dist
+python -m twine check dist/*
+```
+
+Publishing a GitHub Release for a `v*` tag starts PyPI Trusted Publishing only
+after the `pypi` GitHub environment and pending publisher have been configured.
+Merely pushing a branch or tag does not publish a package. The workflow checks
+out the released tag and verifies that it exactly matches the package version
+before requesting an OIDC publishing token.
 
 See `PROVENANCE.md` for the commit-by-commit source map.

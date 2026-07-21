@@ -21,9 +21,9 @@ def _project() -> dict[str, object]:
     return tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
 
 
-def test_development_version_is_consistent():
-    assert _project()["version"] == "0.2.0.dev0"
-    assert graphed_callables.__version__ == "0.2.0.dev0"
+def test_release_version_is_consistent():
+    assert _project()["version"] == "0.2.0"
+    assert graphed_callables.__version__ == "0.2.0"
 
 
 def test_torch_baseline_dependency_is_exact_minor():
@@ -45,7 +45,7 @@ def test_import_does_not_load_te():
             sys.executable,
             "-c",
             "import sys; import graphed_callables as mod; "
-            "assert mod.__version__ == '0.2.0.dev0'; "
+            "assert mod.__version__ == '0.2.0'; "
             "assert not any(name.startswith('transformer_engine') for name in sys.modules)",
         ],
         cwd=ROOT,
