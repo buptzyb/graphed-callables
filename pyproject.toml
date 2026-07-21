@@ -4,13 +4,29 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "graphed-callables"
-version = "0.1.0.dev0"
+version = "0.1.0"
 description = "An extended, TE-compatible superset of torch.cuda.make_graphed_callables"
 readme = "README.md"
 license = "BSD-3-Clause AND Apache-2.0"
-license-files = ["LICENSE", "THIRD_PARTY_LICENSES/*"]
+license-files = ["LICENSE", "PROVENANCE.md", "THIRD_PARTY_LICENSES/*"]
+authors = [{ name = "Robin Zhang" }]
 requires-python = ">=3.10"
 dependencies = ["torch>=2.11.0a0,<2.12"]
+keywords = ["cuda-graphs", "pytorch", "transformer-engine"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://github.com/buptzyb/graphed-callables"
+Repository = "https://github.com/buptzyb/graphed-callables.git"
+Issues = "https://github.com/buptzyb/graphed-callables/issues"
 
 [project.optional-dependencies]
 test = ["pytest", "tomli>=1.1; python_version < '3.11'"]

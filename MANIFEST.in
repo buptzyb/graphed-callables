@@ -1,0 +1,4 @@
+include PROVENANCE.md
+include MANIFEST.in
+recursive-include scripts *.py
+recursive-include .github/workflows *.yml

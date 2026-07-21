@@ -2,13 +2,16 @@
 
 An extended, TE-compatible superset of `torch.cuda.make_graphed_callables`.
 
-This is a standalone repository maintained as two stacked branches:
+This is a standalone repository maintained as two stacked release branches:
 
-- **`core`** is the pure-PyTorch base and never imports TransformerEngine.
-- **`te`** builds on `core` with optional TE-parity integrations.
+- **`torch2.11/core`** is the pure-PyTorch base and never imports
+  TransformerEngine.
+- **`torch2.11/core+te2.16`** builds on `torch2.11/core` with optional
+  TE-parity integrations.
 
-**Status:** complete B0-B4 TE stack on the complete C0-C14 core, with byte-pinned
-PyTorch v2.11 and TransformerEngine v2.16 references.
+**Status:** v0.1.0 release: complete B0-B4 TE stack on the complete C0-C14 core,
+with byte-pinned PyTorch v2.11 and TransformerEngine v2.16 references. R0 adds
+release metadata and automation without changing runtime behavior.
 See `PROVENANCE.md` for the upstream baselines and commit map.
 
 ## Implemented in `core`
@@ -77,8 +80,8 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
   `calibrating`, `recipe`, `amax_reduction_group`, and
   `cache_quantized_params`. Per-callable enable flags, TE's default recipe,
   graph-aware autocast, backward amax updates, and first-microbatch cached-weight
-  control match the released helper. This unreleased package deliberately omits TE's
-  already-deprecated `fp8_*` aliases; post-v2.16 #3015 state
+  control match the released helper. The initial release deliberately omits
+  TE's already-deprecated `fp8_*` aliases; post-v2.16 #3015 state
   getters/setters are intentionally excluded.
 - Quantization support remains lazy: omitting every quantization argument does
   not by itself import TE. If the application already loaded compatible TE
@@ -111,14 +114,24 @@ See `PROVENANCE.md` for the upstream baselines and commit map.
 
 ## Branches
 
-- **`core`** — complete pure-PyTorch C0-C14 stack.
-- **`te`** — complete B0-B4 optional TransformerEngine stack.
+- **`torch2.11/core`** — complete pure-PyTorch C0-C14 stack.
+- **`torch2.11/core+te2.16`** — complete B0-B4 optional TransformerEngine
+  stack plus the R0 v0.1.0 release layer.
 
 ## Install
 
+PyTorch v2.11 is required. TransformerEngine remains optional:
+
+```bash
+pip install graphed-callables
+pip install 'graphed-callables[te]'
+```
+
+For development from a source checkout:
+
 ```bash
 pip install -e .
-pip install -e '.[te]'
+pip install -e '.[test,te]'
 ```
 
 ## Tests
@@ -126,3 +139,19 @@ pip install -e '.[te]'
 ```bash
 python -m pytest -q
 ```
+
+## Release verification
+
+R0 artifacts are checked locally and in CI before publication:
+
+```bash
+python -m build
+python scripts/check_release_artifacts.py dist
+python -m twine check dist/*
+```
+
+Publishing a GitHub Release for a `v*` tag starts PyPI Trusted Publishing after
+the `pypi` GitHub environment and pending publisher have been configured. Merely
+pushing a tag does not publish a package. The workflow checks out the released
+tag and verifies that it exactly matches the package version before requesting
+an OIDC publishing token.
