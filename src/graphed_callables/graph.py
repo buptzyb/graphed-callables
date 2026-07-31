@@ -3,9 +3,10 @@
 # byte-pinned upstream reference lives in _upstream/. This standalone
 # adaptation uses only public torch.cuda objects.
 #
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: BSD-3-Clause AND Apache-2.0
 from __future__ import annotations
 
+import contextlib
 import typing
 from collections.abc import Callable
 from typing import overload, TYPE_CHECKING, TypeAlias, Union
@@ -17,7 +18,44 @@ from torch import Tensor
 if TYPE_CHECKING:
     from torch.cuda import _POOL_HANDLE
 
-__all__ = ["make_graphed_callables"]
+__all__ = [
+    "is_graph_capturing",
+    "make_graphed_callables",
+    "set_capture_end",
+    "set_capture_start",
+]
+
+
+_IS_GRAPH_CAPTURING = False
+
+
+def set_capture_start() -> None:
+    """Record the beginning of graphed-callable capture."""
+    global _IS_GRAPH_CAPTURING
+    _IS_GRAPH_CAPTURING = True
+
+
+def set_capture_end() -> None:
+    """Record the end of graphed-callable capture."""
+    global _IS_GRAPH_CAPTURING
+    _IS_GRAPH_CAPTURING = False
+
+
+def is_graph_capturing() -> bool:
+    """Return whether graphed callables are currently being captured."""
+    return _IS_GRAPH_CAPTURING
+
+
+def graph_pool_handle() -> _POOL_HANDLE:
+    """Return a public PyTorch CUDA graph-pool token."""
+    return torch.cuda.graph_pool_handle()
+
+
+@contextlib.contextmanager
+def _graph_context_wrapper(*args: object, **kwargs: object):
+    """Wrap ``torch.cuda.graph`` for later capture-safety extensions."""
+    with torch.cuda.graph(*args, **kwargs):
+        yield
 
 
 _R = TypeVar("_R")
@@ -26,100 +64,15 @@ _P = ParamSpec("_P")
 _ModuleOrCallable: TypeAlias = Union["torch.nn.Module", Callable[..., object]]
 
 
-@overload
-def make_graphed_callables(
-    callables: _ModuleOrCallable,
-    sample_args: tuple[Tensor, ...],
-    num_warmup_iters: int = 3,
-    allow_unused_input: bool = False,
-    pool: _POOL_HANDLE | None = None,
-) -> _ModuleOrCallable: ...
-
-
-@overload
-def make_graphed_callables(
-    callables: tuple[_ModuleOrCallable, ...],
-    sample_args: tuple[tuple[Tensor, ...], ...],
-    num_warmup_iters: int = 3,
-    allow_unused_input: bool = False,
-    pool: _POOL_HANDLE | None = None,
-) -> tuple[_ModuleOrCallable, ...]: ...
-
-
-def make_graphed_callables(
+def _make_graphed_callables(
     callables: _ModuleOrCallable | tuple[_ModuleOrCallable, ...],
     sample_args: tuple[Tensor, ...] | tuple[tuple[Tensor, ...], ...],
+    *,
     num_warmup_iters: int = 3,
     allow_unused_input: bool = False,
     pool: _POOL_HANDLE | None = None,
 ) -> _ModuleOrCallable | tuple[_ModuleOrCallable, ...]:
-    r"""Accept callables (functions or :class:`nn.Module<torch.nn.Module>`\ s) and returns graphed versions.
-
-    Each graphed callable's forward pass runs its source callable's
-    forward CUDA work as a CUDA graph inside a single autograd node.
-
-    The graphed callable's forward pass also appends
-    a backward node to the autograd graph. During backward, this node runs the
-    callable's backward work as a CUDA graph.
-
-    Therefore, each graphed callable should be a drop-in replacement for its source callable
-    in an autograd-enabled training loop.
-
-    See :ref:`Partial-network capture<partial-network-capture>` for detailed use and constraints.
-
-    If you pass a tuple of several callables, their captures will use the same memory pool.
-    See :ref:`Graph memory management<graph-memory-management>` for when this is appropriate.
-
-    Arguments:
-        callables (torch.nn.Module or Python function, or tuple of these): Callable or callables to graph.
-            See :ref:`Graph memory management<graph-memory-management>` for when passing a tuple of callables
-            is appropriate.  If you pass a tuple of callables, their order in the tuple must be the same order
-            they'll run in the live workload.
-        sample_args (tuple of Tensors, or tuple of tuples of Tensors): Samples args for each callable.
-            If a single callable was passed, ``sample_args`` must be a single tuple of argument Tensors.
-            If a tuple of callables was passed, ``sample_args`` must be tuple of tuples of argument Tensors.
-        num_warmup_iters (int): The number of warmup iterations. Currently, ``DataDistributedParallel`` needs
-            11 iterations for warm up. Default: ``3``.
-        allow_unused_input (bool): If False, specifying inputs that were not used when computing outputs
-            (and therefore their grad is always zero) is an error. Defaults to False.
-        pool (optional): Token (returned by :func:`~torch.cuda.graph_pool_handle` or
-            :meth:`other_Graph_instance.pool()<torch.cuda.CUDAGraph.pool>`) that hints this graph may share memory
-            with the indicated pool.  See :ref:`Graph memory management<graph-memory-management>`.
-
-    .. note::
-        The ``requires_grad`` state of each Tensor in ``sample_args`` must match the state
-        that's expected for the corresponding real input in the training loop.
-
-    .. warning::
-        This API is in beta and may change in future releases.
-
-    .. warning::
-        ``sample_args`` for each callable must contain only Tensors. Other types are not allowed.
-
-    .. warning::
-        Returned callables do not support higher order differentiation (e.g., double backward).
-
-    .. warning::
-        In any :class:`~torch.nn.Module` passed to :func:`~make_graphed_callables`, only parameters
-        may be trainable. Buffers must have ``requires_grad=False``.
-
-    .. warning::
-        After you pass a :class:`torch.nn.Module` through :func:`~make_graphed_callables`,
-        you may not add or remove any of that Module's parameters or buffers.
-
-    .. warning::
-        :class:`torch.nn.Module`\s passed to :func:`~torch.cuda.make_graphed_callables` must not have module hooks
-        registered on them at the time they are passed. However, registering hooks on modules *after* passing them
-        through :func:`~torch.cuda.make_graphed_callables` is allowed.
-
-    .. warning::
-        When running a graphed callable, you must pass its arguments in the same order and format
-        they appeared in that callable's ``sample_args``.
-
-    .. warning::
-        The automatic mixed precision is supported in :func:`~torch.cuda.make_graphed_callables` only with disabled
-        caching. The context manager `torch.cuda.amp.autocast()` must have `cache_enabled=False`.
-    """
+    """Internal implementation for :func:`make_graphed_callables`."""
     if torch.is_autocast_enabled() and torch.is_autocast_cache_enabled():
         raise RuntimeError(
             "make_graphed_callables does not support the autocast caching. Please set `cache_enabled=False`."
@@ -177,7 +130,7 @@ def make_graphed_callables(
     fwd_graphs = [torch.cuda.CUDAGraph() for _ in range(len(callables))]
     bwd_graphs = [torch.cuda.CUDAGraph() for _ in range(len(callables))]
 
-    mempool = torch.cuda.graph_pool_handle() if pool is None else pool
+    mempool = graph_pool_handle() if pool is None else pool
 
     # Warmup
     # Hopefully prevents cudnn benchmarking and other lazy-initialization cuda work
@@ -216,7 +169,7 @@ def make_graphed_callables(
     per_callable_static_outputs = []
     per_callable_output_unflatten_spec = []
     for func, args, fwd_graph in zip(callables, _sample_args, fwd_graphs):
-        with torch.cuda.graph(fwd_graph, pool=mempool):
+        with _graph_context_wrapper(fwd_graph, pool=mempool):
             func_outputs = func(*args)
 
         flatten_outputs, spec = torch.utils._pytree.tree_flatten(func_outputs)
@@ -240,7 +193,7 @@ def make_graphed_callables(
         outputs_grad = tuple(o for o in static_outputs if o.requires_grad)
         grad_inputs = None
         if len(outputs_grad) > 0:
-            with torch.cuda.graph(bwd_graph, pool=mempool):
+            with _graph_context_wrapper(bwd_graph, pool=mempool):
                 grad_inputs = torch.autograd.grad(
                     outputs=outputs_grad,
                     inputs=tuple(i for i in static_input_surface if i.requires_grad),
@@ -377,3 +330,109 @@ def make_graphed_callables(
         return ret[0]
 
     return tuple(ret)
+
+
+@overload
+def make_graphed_callables(
+    callables: _ModuleOrCallable,
+    sample_args: tuple[Tensor, ...],
+    num_warmup_iters: int = 3,
+    allow_unused_input: bool = False,
+    pool: _POOL_HANDLE | None = None,
+) -> _ModuleOrCallable: ...
+
+
+@overload
+def make_graphed_callables(
+    callables: tuple[_ModuleOrCallable, ...],
+    sample_args: tuple[tuple[Tensor, ...], ...],
+    num_warmup_iters: int = 3,
+    allow_unused_input: bool = False,
+    pool: _POOL_HANDLE | None = None,
+) -> tuple[_ModuleOrCallable, ...]: ...
+
+
+def make_graphed_callables(
+    callables: _ModuleOrCallable | tuple[_ModuleOrCallable, ...],
+    sample_args: tuple[Tensor, ...] | tuple[tuple[Tensor, ...], ...],
+    num_warmup_iters: int = 3,
+    allow_unused_input: bool = False,
+    pool: _POOL_HANDLE | None = None,
+) -> _ModuleOrCallable | tuple[_ModuleOrCallable, ...]:
+    r"""Accept callables (functions or :class:`nn.Module<torch.nn.Module>`\ s) and returns graphed versions.
+
+    Each graphed callable's forward pass runs its source callable's
+    forward CUDA work as a CUDA graph inside a single autograd node.
+
+    The graphed callable's forward pass also appends
+    a backward node to the autograd graph. During backward, this node runs the
+    callable's backward work as a CUDA graph.
+
+    Therefore, each graphed callable should be a drop-in replacement for its source callable
+    in an autograd-enabled training loop.
+
+    See :ref:`Partial-network capture<partial-network-capture>` for detailed use and constraints.
+
+    If you pass a tuple of several callables, their captures will use the same memory pool.
+    See :ref:`Graph memory management<graph-memory-management>` for when this is appropriate.
+
+    Arguments:
+        callables (torch.nn.Module or Python function, or tuple of these): Callable or callables to graph.
+            See :ref:`Graph memory management<graph-memory-management>` for when passing a tuple of callables
+            is appropriate.  If you pass a tuple of callables, their order in the tuple must be the same order
+            they'll run in the live workload.
+        sample_args (tuple of Tensors, or tuple of tuples of Tensors): Samples args for each callable.
+            If a single callable was passed, ``sample_args`` must be a single tuple of argument Tensors.
+            If a tuple of callables was passed, ``sample_args`` must be tuple of tuples of argument Tensors.
+        num_warmup_iters (int): The number of warmup iterations. Currently, ``DataDistributedParallel`` needs
+            11 iterations for warm up. Default: ``3``.
+        allow_unused_input (bool): If False, specifying inputs that were not used when computing outputs
+            (and therefore their grad is always zero) is an error. Defaults to False.
+        pool (optional): Token (returned by :func:`~torch.cuda.graph_pool_handle` or
+            :meth:`other_Graph_instance.pool()<torch.cuda.CUDAGraph.pool>`) that hints this graph may share memory
+            with the indicated pool.  See :ref:`Graph memory management<graph-memory-management>`.
+
+    .. note::
+        The ``requires_grad`` state of each Tensor in ``sample_args`` must match the state
+        that's expected for the corresponding real input in the training loop.
+
+    .. warning::
+        This API is in beta and may change in future releases.
+
+    .. warning::
+        ``sample_args`` for each callable must contain only Tensors. Other types are not allowed.
+
+    .. warning::
+        Returned callables do not support higher order differentiation (e.g., double backward).
+
+    .. warning::
+        In any :class:`~torch.nn.Module` passed to :func:`~make_graphed_callables`, only parameters
+        may be trainable. Buffers must have ``requires_grad=False``.
+
+    .. warning::
+        After you pass a :class:`torch.nn.Module` through :func:`~make_graphed_callables`,
+        you may not add or remove any of that Module's parameters or buffers.
+
+    .. warning::
+        :class:`torch.nn.Module`\s passed to :func:`~torch.cuda.make_graphed_callables` must not have module hooks
+        registered on them at the time they are passed. However, registering hooks on modules *after* passing them
+        through :func:`~torch.cuda.make_graphed_callables` is allowed.
+
+    .. warning::
+        When running a graphed callable, you must pass its arguments in the same order and format
+        they appeared in that callable's ``sample_args``.
+
+    .. warning::
+        The automatic mixed precision is supported in :func:`~torch.cuda.make_graphed_callables` only with disabled
+        caching. The context manager `torch.cuda.amp.autocast()` must have `cache_enabled=False`.
+    """
+    set_capture_start()
+    result = _make_graphed_callables(
+        callables,
+        sample_args,
+        num_warmup_iters=num_warmup_iters,
+        allow_unused_input=allow_unused_input,
+        pool=pool,
+    )
+    set_capture_end()
+    return result

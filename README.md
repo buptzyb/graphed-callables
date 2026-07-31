@@ -10,19 +10,23 @@ This repository maintains baseline-specific stacked branches:
 - `torch2.13/core+te2.19` adds optional TransformerEngine integration on top of
   the exact `core` tip.
 
-## Implemented through C2
+## Implemented through C3
 
 - Complete reference-only snapshots of PyTorch v2.13.0 and the
   TransformerEngine 2.19 graph oracle at PR #3427 head `a3f1d527`, based on
   the unchanged `869f99c` graph blob.
 - A standalone extraction of PyTorch v2.13.0
-  `torch.cuda.make_graphed_callables`, changed only to use public
-  `torch.cuda.graph_pool_handle` and `torch.cuda.CUDAGraph` symbols.
+  `torch.cuda.make_graphed_callables` using only public PyTorch CUDA symbols.
+- A TE-shaped internal `_make_graphed_callables` plus public
+  `make_graphed_callables` wrapper. The full API docstring belongs directly to
+  the public function, while the internal helper has only a short description.
+- Public `set_capture_start`, `set_capture_end`, and `is_graph_capturing`
+  helpers report whether the public wrapper is executing capture setup.
 - Differential CUDA output/gradient/error tests against the native helper,
   including the inherited cyclic-GC capture hazard as explicit evidence.
 
-No TE-shaped wrapper, ordered extension, capture-state API, or optional TE
-runtime exists at this layer.
+Runtime behavior remains the PyTorch baseline. Ordered capture, GC protection,
+and optional TE integration are not present at this layer.
 
 ## Development
 
