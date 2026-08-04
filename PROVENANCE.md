@@ -35,6 +35,7 @@ Both snapshots are reference-only and never imported by runtime code.
 | C3 | TE-shaped `_make_graphed_callables`/public wrapper, capture-state API, overloads, and direct public docstring | TransformerEngine `869f99c` `graph.py` lines 32–72, 145–163, and 1336 onward (Apache-2.0), retaining the C2 PyTorch implementation body |
 | C4 | Exception-safe automatic-GC capture guard and capture-state restoration | TransformerEngine `869f99c` `graph.py` lines 87–102 (Apache-2.0), strengthened with `finally` restoration for graph-context and public-wrapper exceptions |
 | C5 | Canonical ordered-only warmup and capture backbone with synthetic one-chunk schedule; outstanding training outputs use TE's `per_fwd_outputs`/`per_callable_*_idx` naming | TransformerEngine `869f99c` ordered loops and PR #2831 full-schedule warmup semantics, with the legacy no-order implementation removed; the independently introduced last-consumer behavior was revalidated against PR #3427 commit `698cd802939f3b459c30b1ffa43d5ab21ad3e166` |
+| C6 | Explicit graph-safe CUDA generators, default/extra state restoration, and registration across graph groups | PyTorch 2.13 public `CUDAGraph.register_generator_state` contract (BSD-3-Clause) and TransformerEngine `869f99c` `graph.py` lines 478–483 and 1603–1635 (Apache-2.0), generalized to a pure-torch public interface |
 
 ## Inherited baseline limitations
 

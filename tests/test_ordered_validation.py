@@ -16,7 +16,7 @@ def test_sample_args_count_must_match_callables_before_cuda():
         make_graphed_callables(modules, sample_args)
 
 
-def test_explicit_schedule_is_not_public_until_c11():
+def test_explicit_schedule_is_not_public_until_c12():
     assert "_order" not in inspect.signature(make_graphed_callables).parameters
     assert "_num_layers_per_chunk" not in inspect.signature(
         make_graphed_callables

@@ -17,19 +17,22 @@ from graphed_callables import (
 )
 
 
-def test_base_signature_matches_torch_native():
+def test_first_five_signature_parameters_match_torch_native():
     ours = inspect.signature(make_graphed_callables)
     native = inspect.signature(torch.cuda.make_graphed_callables)
-    assert [(p.name, p.default, p.kind) for p in ours.parameters.values()] == [
+    native_parameters = list(native.parameters.values())
+    ours_parameters = list(ours.parameters.values())[: len(native_parameters)]
+    assert [(p.name, p.default, p.kind) for p in ours_parameters] == [
         (p.name, p.default, p.kind) for p in native.parameters.values()
     ]
 
 
-def test_public_docstring_is_the_pytorch_baseline_docstring():
+def test_public_docstring_extends_the_pytorch_baseline_docstring():
     doc = inspect.getdoc(make_graphed_callables)
     assert doc is not None
     assert "Arguments:" in doc
     assert "sample_kwargs" not in doc
+    assert "extra_generators" in doc
     assert make_graphed_callables.__doc__ is not graph_module._make_graphed_callables.__doc__
     assert graph_module._make_graphed_callables.__doc__.startswith("Internal implementation")
 

@@ -9,12 +9,18 @@ from __future__ import annotations
 import contextlib
 import gc
 import typing
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import overload, TYPE_CHECKING, TypeAlias, Union
 from typing_extensions import ParamSpec, TypeVar
 
 import torch
 from torch import Tensor
+
+from ._rng import (
+    _canonicalize_extra_generators,
+    _GeneratorStateGuard,
+    _register_extra_generators,
+)
 
 if TYPE_CHECKING:
     from torch.cuda import _POOL_HANDLE
@@ -84,6 +90,7 @@ def _make_graphed_callables(
     num_warmup_iters: int = 3,
     allow_unused_input: bool = False,
     pool: _POOL_HANDLE | None = None,
+    _rng_guard: _GeneratorStateGuard,
 ) -> _ModuleOrCallable | tuple[_ModuleOrCallable, ...]:
     """Internal implementation for :func:`make_graphed_callables`."""
     if torch.is_autocast_enabled() and torch.is_autocast_cache_enabled():
@@ -148,6 +155,13 @@ def _make_graphed_callables(
 
     fwd_graphs = [torch.cuda.CUDAGraph() for _ in range(len(callables))]
     bwd_graphs = [torch.cuda.CUDAGraph() for _ in range(len(callables))]
+
+    registered_generators = _rng_guard.start()
+    _register_extra_generators(
+        registered_generators,
+        fwd_graphs,
+        bwd_graphs,
+    )
 
     mempool = graph_pool_handle() if pool is None else pool
 
@@ -452,6 +466,8 @@ def make_graphed_callables(
     num_warmup_iters: int = 3,
     allow_unused_input: bool = False,
     pool: _POOL_HANDLE | None = None,
+    *,
+    extra_generators: Sequence[torch.Generator] | None = None,
 ) -> _ModuleOrCallable: ...
 
 
@@ -462,6 +478,8 @@ def make_graphed_callables(
     num_warmup_iters: int = 3,
     allow_unused_input: bool = False,
     pool: _POOL_HANDLE | None = None,
+    *,
+    extra_generators: Sequence[torch.Generator] | None = None,
 ) -> tuple[_ModuleOrCallable, ...]: ...
 
 
@@ -471,6 +489,8 @@ def make_graphed_callables(
     num_warmup_iters: int = 3,
     allow_unused_input: bool = False,
     pool: _POOL_HANDLE | None = None,
+    *,
+    extra_generators: Sequence[torch.Generator] | None = None,
 ) -> _ModuleOrCallable | tuple[_ModuleOrCallable, ...]:
     r"""Accept callables (functions or :class:`nn.Module<torch.nn.Module>`\ s) and returns graphed versions.
 
@@ -505,6 +525,14 @@ def make_graphed_callables(
         pool (optional): Token (returned by :func:`~torch.cuda.graph_pool_handle` or
             :meth:`other_Graph_instance.pool()<torch.cuda.CUDAGraph.pool>`) that hints this graph may share memory
             with the indicated pool.  See :ref:`Graph memory management<graph-memory-management>`.
+        extra_generators (sequence of torch.Generator, optional): Additional
+            CUDA generators used by captured random operations. Each generator
+            is registered with every forward and backward graph. Duplicate
+            objects, including the current default CUDA generator, are handled
+            once. All generators must belong to the current capture device.
+            Their states, together with the default generator state, are
+            restored after successful or failed graph construction. Changing
+            this generator set requires a new capture. Default: ``None``.
 
     .. note::
         The ``requires_grad`` state of each Tensor in ``sample_args`` must match the state
@@ -540,6 +568,8 @@ def make_graphed_callables(
         The automatic mixed precision is supported in :func:`~torch.cuda.make_graphed_callables` only with disabled
         caching. The context manager `torch.cuda.amp.autocast()` must have `cache_enabled=False`.
     """
+    canonical_extra_generators = _canonicalize_extra_generators(extra_generators)
+    rng_guard = _GeneratorStateGuard(canonical_extra_generators)
     set_capture_start()
     try:
         return _make_graphed_callables(
@@ -548,6 +578,10 @@ def make_graphed_callables(
             num_warmup_iters=num_warmup_iters,
             allow_unused_input=allow_unused_input,
             pool=pool,
+            _rng_guard=rng_guard,
         )
     finally:
-        set_capture_end()
+        try:
+            rng_guard.restore()
+        finally:
+            set_capture_end()
